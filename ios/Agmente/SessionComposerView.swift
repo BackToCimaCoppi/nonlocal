@@ -4,6 +4,171 @@ import Photos
 import ACPClient
 import ACP
 
+// MARK: - Pure Formatting & Style Helpers (UX-2 / AC-12, AC-13, AC-14)
+
+enum ComposerModeTone: Equatable {
+    case red
+    case orange
+    case purple
+    case blue
+    case green
+}
+
+struct ComposerModeStyle: Equatable {
+    let iconName: String
+    let tone: ComposerModeTone
+}
+
+enum ComposerFormatting {
+    static let workingDirectoryIconName = "terminal"
+    static let commandsIconName = "slash.circle"
+    static let imageAttachmentIconName = "photo"
+
+    static func modeStyle(for modeId: String?) -> ComposerModeStyle {
+        switch modeId?.lowercased() {
+        case "auto", "yolo":
+            return ComposerModeStyle(iconName: "bolt.fill", tone: .red)
+        case "accept-edits", "auto-edit", "code":
+            return ComposerModeStyle(iconName: "chevron.left.forwardslash.chevron.right", tone: .orange)
+        case "plan", "architect":
+            return ComposerModeStyle(iconName: "list.bullet.clipboard", tone: .purple)
+        case "default":
+            return ComposerModeStyle(iconName: "shield.lefthalf.filled", tone: .blue)
+        case "ask", "chat":
+            return ComposerModeStyle(iconName: "bubble.left.and.bubble.right", tone: .blue)
+        case "debug":
+            return ComposerModeStyle(iconName: "ladybug", tone: .green)
+        default:
+            return ComposerModeStyle(iconName: "shield.lefthalf.filled", tone: .blue)
+        }
+    }
+
+    static func iconForConfigOption(_ optionId: String) -> String {
+        if optionId == ACPModelConfig.configId { return "cpu" }
+        if optionId == "thought_level" { return "brain" }
+        return "slider.horizontal.3"
+    }
+
+    static func foregroundColor(for tone: ComposerModeTone) -> Color {
+        switch tone {
+        case .red: return .red
+        case .orange: return .orange
+        case .purple: return .purple
+        case .blue: return .blue
+        case .green: return .green
+        }
+    }
+
+    static func backgroundColor(for tone: ComposerModeTone, colorScheme: ColorScheme) -> Color {
+        let isDark = (colorScheme == .dark)
+        switch tone {
+        case .red:
+            return isDark
+                ? Color(red: 1.0, green: 69.0 / 255.0, blue: 58.0 / 255.0).opacity(0.24)
+                : Color(red: 1.0, green: 59.0 / 255.0, blue: 48.0 / 255.0).opacity(0.16)
+        case .orange:
+            return isDark
+                ? Color(red: 1.0, green: 159.0 / 255.0, blue: 10.0 / 255.0).opacity(0.24)
+                : Color(red: 1.0, green: 149.0 / 255.0, blue: 0.0).opacity(0.16)
+        case .purple:
+            return isDark
+                ? Color(red: 191.0 / 255.0, green: 90.0 / 255.0, blue: 242.0 / 255.0).opacity(0.24)
+                : Color(red: 175.0 / 255.0, green: 82.0 / 255.0, blue: 222.0 / 255.0).opacity(0.16)
+        case .blue:
+            return isDark
+                ? Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0).opacity(0.25)
+                : Color(red: 0.0, green: 122.0 / 255.0, blue: 1.0).opacity(0.15)
+        case .green:
+            return isDark
+                ? Color(red: 48.0 / 255.0, green: 209.0 / 255.0, blue: 88.0 / 255.0).opacity(0.24)
+                : Color(red: 52.0 / 255.0, green: 199.0 / 255.0, blue: 89.0 / 255.0).opacity(0.16)
+        }
+    }
+
+    static func modeAccessibilityLabel(modeName: String) -> String {
+        AppLocalization.localized("Mode: \(modeName)")
+    }
+
+    static func modelAccessibilityLabel(modelName: String) -> String {
+        AppLocalization.localized("Model: \(modelName)")
+    }
+
+    static func thinkingAccessibilityLabel(level: String) -> String {
+        AppLocalization.localized("Thinking: \(level)")
+    }
+
+    static func configAccessibilityLabel(option: ACPSessionConfigOption) -> String {
+        let valueText: String
+        switch option.kind {
+        case .select:
+            valueText = option.selectedChoiceName ?? option.currentValue.stringValue ?? "—"
+        case .boolean:
+            let isOn = option.currentValue.boolValue ?? false
+            valueText = isOn ? AppLocalization.localized("On") : AppLocalization.localized("Off")
+        case .unknown:
+            valueText = "—"
+        }
+        if option.id == ACPModelConfig.configId {
+            return modelAccessibilityLabel(modelName: valueText)
+        }
+        if option.id == "thought_level" {
+            return thinkingAccessibilityLabel(level: valueText)
+        }
+        return "\(option.name): \(valueText)"
+    }
+
+    /// Compact visible text for the fixed 64pt right footer cell (and `.accessibilityValue`).
+    /// Never includes `$`, currency cost, or `"tok"`.
+    static func compactUsageText(_ usage: ACPUsageInfo?) -> String {
+        guard let usage else { return "—" }
+        if let fraction = usage.fraction {
+            return "\(Int((fraction * 100).rounded()))%"
+        }
+        if usage.used > 0 {
+            if usage.used >= 1000 {
+                if usage.used % 1000 == 0 {
+                    return "\(usage.used / 1000)k"
+                }
+                let kValue = Double(usage.used) / 1000.0
+                if kValue >= 10 {
+                    return "\(Int(kValue.rounded()))k"
+                }
+                return String(format: "%.1fk", kValue)
+            }
+            return "\(usage.used)"
+        }
+        return "—"
+    }
+
+    /// Full VoiceOver accessibility label retaining percentage, token counts, and formatted cost.
+    static func usageAccessibilityLabel(_ usage: ACPUsageInfo?) -> String {
+        guard let usage else {
+            return "Context usage: —"
+        }
+        var text = "Context \(usage.used) of \(usage.size) tokens"
+        if let fraction = usage.fraction {
+            text += " (\(Int((fraction * 100).rounded()))%)"
+        }
+        if let cost = usage.cost {
+            text += ", cost \(formatUsageCost(cost))"
+        }
+        return text
+    }
+
+    static func formatUsageCost(_ cost: ACPUsageCost) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.numberStyle = .currency
+        formatter.currencyCode = cost.currency
+        formatter.maximumFractionDigits = cost.amount < 1 ? 4 : 2
+        if cost.currency.uppercased() == "USD" {
+            formatter.currencySymbol = "$"
+        }
+        return formatter.string(from: NSNumber(value: cost.amount))
+            ?? String(format: "%.2f %@", cost.amount, cost.currency)
+    }
+}
+
 extension SessionDetailView {
     var textEditorHeight: CGFloat {
         let uiFont = UIFont.preferredFont(forTextStyle: .body)
@@ -21,6 +186,49 @@ extension SessionDetailView {
 
     private var promptPlaceholderText: String {
         String(localized: "Message the agent…")
+    }
+
+    private var orderedVisibleConfigOptions: [ACPSessionConfigOption] {
+        let options = sessionViewModel.visibleConfigOptions()
+        let modelOptions = options.filter { $0.id == ACPModelConfig.configId }
+        let thoughtOptions = options.filter { $0.id == "thought_level" }
+        let otherOptions = options.filter { $0.id != ACPModelConfig.configId && $0.id != "thought_level" }
+        return modelOptions + thoughtOptions + otherOptions
+    }
+
+    private var footerModelName: String {
+        if let modelOption = sessionViewModel.visibleConfigOptions().first(where: { $0.id == ACPModelConfig.configId }) {
+            let candidate = (modelOption.selectedChoiceName ?? modelOption.currentValue.stringValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty {
+                return candidate
+            }
+        }
+        if let id = sessionViewModel.currentModelId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            return id
+        }
+        return "—"
+    }
+
+    private var footerThoughtName: String? {
+        guard let thoughtOption = sessionViewModel.visibleConfigOptions().first(where: { $0.id == "thought_level" }) else {
+            return nil
+        }
+        let candidate = (thoughtOption.selectedChoiceName ?? thoughtOption.currentValue.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return candidate.isEmpty ? nil : candidate
+    }
+
+    private var footerDividerColor: Color {
+        colorScheme == .dark
+            ? Color(red: 235.0 / 255.0, green: 235.0 / 255.0, blue: 245.0 / 255.0).opacity(0.18)
+            : Color(red: 60.0 / 255.0, green: 60.0 / 255.0, blue: 67.0 / 255.0).opacity(0.16)
+    }
+
+    private var footerVerticalDivider: some View {
+        Rectangle()
+            .fill(footerDividerColor)
+            .frame(width: 1, height: 13)
     }
 
     var activeSlashToken: SlashCommandToken? {
@@ -120,7 +328,6 @@ extension SessionDetailView {
         return textView
     }
 
-
     var composer: some View {
         let hasPrompt = !sessionViewModel.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasImages = !sessionViewModel.attachedImages.isEmpty
@@ -154,63 +361,50 @@ extension SessionDetailView {
             model.sendCancel(serverId: serverViewModel.id, sessionId: serverViewModel.sessionId)
         }
 
-        return VStack(alignment: .leading, spacing: 8) {
-            // Mode picker, model/config capsules, tools, and usage badge in one scrollable row
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    // Mode picker (if modes available)
-                    if !sessionViewModel.availableModes.isEmpty {
-                        modePicker
-                    }
-
-                    ForEach(sessionViewModel.visibleConfigOptions(), id: \.id) { option in
-                        configOptionControl(for: option)
-                    }
-
-                    // Working directory button
-                    Button {
-                        showingWorkingDirectoryPicker = true
-                    } label: {
-                        Image(systemName: "folder")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Color(.systemGray5))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .foregroundStyle(model.currentSessionCwd(for: serverViewModel.id, sessionId: serverViewModel.sessionId).isEmpty ? .secondary : .primary)
-                    }
-                    .accessibilityIdentifier("acp-cwd-button")
-
-                    if !sessionViewModel.availableCommands.isEmpty {
-                        commandPicker
-                    }
-
-                    // Image attachment button
-                    imageAttachmentButton
-
-                    // Context-window usage / cost (shown once the agent reports it)
-                    usageBadge
+        return VStack(alignment: .leading, spacing: 0) {
+            // Tier 1: Non-scrolling equal-width pure-icon action button row
+            HStack(spacing: 8) {
+                if !sessionViewModel.availableModes.isEmpty {
+                    modePicker
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 2)
+
+                ForEach(orderedVisibleConfigOptions, id: \.id) { option in
+                    configOptionControl(for: option)
+                }
+
+                // Working directory button (terminal icon to avoid colliding with top-bar folder browser)
+                Button {
+                    showingWorkingDirectoryPicker = true
+                } label: {
+                    Image(systemName: ComposerFormatting.workingDirectoryIconName)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+                        .background(Color(.systemGray5))
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("acp-cwd-button")
+                .accessibilityLabel(AppLocalization.localized("Working Directory"))
+
+                if !sessionViewModel.availableCommands.isEmpty {
+                    commandPicker
+                }
+
+                imageAttachmentButton
             }
-            .overlay(alignment: .trailing) {
-                LinearGradient(
-                    colors: [Color.clear, Color(.systemGray6).opacity(0.9)],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: 14)
-                .allowsHitTesting(false)
-            }
+            .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("acp-composer-toolbar")
 
-            // Image attachment preview (if any images attached)
+            // Optional Tier 1.5: Image attachment preview strip between action row and input row
             if !sessionViewModel.attachedImages.isEmpty {
                 imageAttachmentPreview
-                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
             }
 
+            // Tier 2: Input editor + Send/Stop button
             HStack(alignment: .bottom, spacing: 8) {
                 ZStack(alignment: .topLeading) {
                     TextEditor(text: $sessionViewModel.promptText, selection: $promptSelection)
@@ -248,17 +442,19 @@ extension SessionDetailView {
                         )
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .font(.body)
+                        .font(.system(size: 16))
                         .scrollContentBackground(.hidden)
 
                     if sessionViewModel.promptText.isEmpty && sessionViewModel.attachedImages.isEmpty {
                         Text(promptPlaceholderText)
+                            .font(.system(size: 16))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 12)
                             .allowsHitTesting(false)
                     }
                 }
+                .frame(minHeight: 44)
                 .background(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(Color(.systemBackground))
@@ -297,16 +493,96 @@ extension SessionDetailView {
                 .accessibilityIdentifier("acp-send-button")
                 .accessibilityValue(Text(verbatim: serverViewModel.isStreaming ? "stop" : "send"))
             }
+            .padding(.top, 8)
+
+            // Tier 3: Borderless, zero-card-background, read-only fixed-width 3-cell footer status bar
+            composerFooterStatusBar
+                .padding(.top, 6)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 4)
-        .padding(.vertical, 8)
         .onChange(of: selectedPhotoItems) { _, newItems in
             Task {
                 await loadSelectedPhotos(newItems)
                 selectedPhotoItems = []
             }
         }
+    }
+
+    // MARK: - Read-Only Fixed-Width 3-Cell Footer Status Bar (UX-2)
+
+    private var composerFooterStatusBar: some View {
+        let modelText = footerModelName
+        let thoughtText = footerThoughtName
+        let compactUsage = ComposerFormatting.compactUsageText(sessionViewModel.usage)
+        let hasUsage = compactUsage != "—"
+
+        return HStack(spacing: 0) {
+            // Left cell: Model name (1fr, leading, tail-truncated)
+            Text(modelText)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(modelText == "—" ? Color.secondary.opacity(0.6) : Color.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24, alignment: .leading)
+                .padding(.leading, 4)
+                .padding(.trailing, 8)
+
+            // Middle cell: Thought level (strictly fixed 78pt, centered)
+            ZStack {
+                Color.primary.opacity(0.001)
+                HStack(spacing: 4) {
+                    if let thoughtText {
+                        Image(systemName: "brain")
+                            .font(.system(size: 11, weight: .medium))
+                        Text(thoughtText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text("—")
+                    }
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(thoughtText == nil ? Color.secondary.opacity(0.6) : Color.secondary)
+                .padding(.horizontal, 6)
+            }
+            .frame(width: 78, height: 24, alignment: .center)
+            .contentShape(Rectangle())
+            .overlay(alignment: .leading) {
+                footerVerticalDivider
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("acp-footer-thought")
+            .accessibilityLabel(ComposerFormatting.thinkingAccessibilityLabel(level: thoughtText ?? "—"))
+            .accessibilityValue(thoughtText ?? "—")
+
+            // Right cell: Context usage (strictly fixed 64pt, centered, permanently mounted)
+            ZStack {
+                Color.primary.opacity(0.001)
+                HStack(spacing: 4) {
+                    if hasUsage {
+                        Image(systemName: "gauge.with.dots.needle.33percent")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    Text(compactUsage)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(hasUsage ? Color.secondary : Color.secondary.opacity(0.6))
+                .padding(.horizontal, 6)
+            }
+            .frame(width: 64, height: 24, alignment: .center)
+            .contentShape(Rectangle())
+            .overlay(alignment: .leading) {
+                footerVerticalDivider
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("acp-usage-badge")
+            .accessibilityLabel(ComposerFormatting.usageAccessibilityLabel(sessionViewModel.usage))
+            .accessibilityValue(compactUsage)
+        }
+        .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+        .allowsHitTesting(false)
     }
 
     // MARK: - Slash Commands
@@ -338,17 +614,18 @@ extension SessionDetailView {
                 .accessibilityIdentifier("acp-command-menu-\(command.name)")
             }
         } label: {
-            Image(systemName: "slash.circle")
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(
-                    Color(.systemGray5)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+            Image(systemName: ComposerFormatting.commandsIconName)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Color(.label))
+                .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+                .background(Color(.systemGray5))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
         .menuStyle(.borderlessButton)
+        .tint(.primary)
+        .frame(maxWidth: .infinity)
         .accessibilityIdentifier("acp-commands-button")
+        .accessibilityLabel(AppLocalization.localized("Slash Commands"))
     }
 
     // MARK: - Image Attachment Button
@@ -371,16 +648,18 @@ extension SessionDetailView {
                 }
             }
         } label: {
-            Image(systemName: "photo")
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(supportsImages ? Color(.systemGray5) : Color(.systemGray6))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .foregroundStyle(supportsImages ? .primary : .quaternary)
+            Image(systemName: ComposerFormatting.imageAttachmentIconName)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(supportsImages ? Color.primary : Color.secondary.opacity(0.4))
+                .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+                .background(supportsImages ? Color(.systemGray5) : Color(.systemGray5).opacity(0.5))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
         .disabled(!canAttach)
         .accessibilityIdentifier("acp-image-button")
+        .accessibilityLabel(AppLocalization.localized("Attach Image"))
         .photosPicker(
             isPresented: $showingImagePicker,
             selection: $selectedPhotoItems,
@@ -429,18 +708,16 @@ extension SessionDetailView {
         }
     }
 
-    // MARK: - Photo Loading
+    // MARK: - Photo Loading (Background ImageIO Downscale — TD-7)
 
     private func loadSelectedPhotos(_ items: [PhotosPickerItem]) async {
         for item in items {
-            guard sessionViewModel.canAttachMoreImages else { break }
+            let canAttach = await MainActor.run { sessionViewModel.canAttachMoreImages }
+            guard canAttach else { break }
 
             do {
-                if let data = try await item.loadTransferable(type: Data.self),
-                   let image = UIImage(data: data) {
-                    _ = await MainActor.run {
-                        sessionViewModel.addImageAttachment(image)
-                    }
+                if let data = try await item.loadTransferable(type: Data.self) {
+                    _ = await sessionViewModel.addImageAttachment(from: data)
                 }
             } catch {
             }
@@ -463,43 +740,46 @@ extension SessionDetailView {
         }
     }
 
+    // MARK: - Mode Picker
 
     var modePicker: some View {
-        Menu {
+        let currentStyle = ComposerFormatting.modeStyle(for: sessionViewModel.currentModeId)
+        return Menu {
             let modes: [AgentModeOption] = sessionViewModel.availableModes
             ForEach(modes, id: \AgentModeOption.id) { (mode: AgentModeOption) in
+                let itemStyle = ComposerFormatting.modeStyle(for: mode.id)
+                let isSelected = sessionViewModel.currentModeId == mode.id
                 Button {
                     model.sendSetMode(mode.id, serverId: serverViewModel.id, sessionId: serverViewModel.sessionId)
                 } label: {
-                    HStack {
-                        Text(mode.name)
-                        if sessionViewModel.currentModeId == mode.id {
+                    if isSelected {
+                        Label {
+                            Text(mode.name)
+                        } icon: {
                             Image(systemName: "checkmark")
+                        }
+                    } else {
+                        Label {
+                            Text(mode.name)
+                        } icon: {
+                            Image(systemName: itemStyle.iconName)
+                                .foregroundStyle(ComposerFormatting.foregroundColor(for: itemStyle.tone))
                         }
                     }
                 }
             }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: iconForMode(sessionViewModel.currentModeId))
-                    .font(.caption.weight(.semibold))
-                Text(currentModeName)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(colorForMode(sessionViewModel.currentModeId).opacity(0.15))
-            .foregroundStyle(colorForMode(sessionViewModel.currentModeId))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            Image(systemName: currentStyle.iconName)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(ComposerFormatting.foregroundColor(for: currentStyle.tone))
+                .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+                .background(ComposerFormatting.backgroundColor(for: currentStyle.tone, colorScheme: colorScheme))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
         .menuStyle(.borderlessButton)
+        .frame(maxWidth: .infinity)
         .accessibilityIdentifier("acp-mode-picker")
+        .accessibilityLabel(ComposerFormatting.modeAccessibilityLabel(modeName: currentModeName))
     }
 
     var currentModeName: String {
@@ -507,76 +787,17 @@ extension SessionDetailView {
            let mode = sessionViewModel.availableModes.first(where: { $0.id == modeId }) {
             return mode.name
         }
-        return sessionViewModel.availableModes.first?.name ?? "Mode"
+        return sessionViewModel.availableModes.first?.name ?? AppLocalization.localized("Mode")
     }
 
-    /// Compact, read-only context-window usage / cost readout, driven by ACP `usage_update`.
-    @ViewBuilder
-    var usageBadge: some View {
-        if let usage = sessionViewModel.usage {
-            HStack(spacing: 5) {
-                Image(systemName: "gauge.with.dots.needle.33percent")
-                    .font(.caption2.weight(.semibold))
-                Text(usageLabel(usage))
-                    .font(.caption2.weight(.medium))
-                    .monospacedDigit()
-                    .lineLimit(1)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color(.systemGray5))
-            .foregroundStyle(.secondary)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .accessibilityElement(children: .ignore)
-            .accessibilityIdentifier("acp-usage-badge")
-            .accessibilityLabel(usageAccessibilityLabel(usage))
-        }
-    }
-
-    private func usageLabel(_ usage: ACPUsageInfo) -> String {
-        var parts: [String] = []
-        if let fraction = usage.fraction {
-            parts.append("\(Int((fraction * 100).rounded()))%")
-        }
-        if let cost = usage.cost {
-            parts.append(formatUsageCost(cost))
-        }
-        if parts.isEmpty {
-            parts.append("\(usage.used) tok")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func usageAccessibilityLabel(_ usage: ACPUsageInfo) -> String {
-        var text = "Context \(usage.used) of \(usage.size) tokens"
-        if let fraction = usage.fraction {
-            text += " (\(Int((fraction * 100).rounded())) percent)"
-        }
-        if let cost = usage.cost {
-            text += ", cost \(formatUsageCost(cost))"
-        }
-        return text
-    }
-
-    private func formatUsageCost(_ cost: ACPUsageCost) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .currency
-        formatter.currencyCode = cost.currency
-        formatter.maximumFractionDigits = cost.amount < 1 ? 4 : 2
-        return formatter.string(from: NSNumber(value: cost.amount))
-            ?? String(format: "%.2f %@", cost.amount, cost.currency)
-    }
+    // MARK: - Config Option Controls (Model / Thought Level / Other)
 
     @ViewBuilder
     func configOptionControl(for option: ACPSessionConfigOption) -> some View {
         let isModelOption = option.id == ACPModelConfig.configId
-        let iconName: String = {
-            if isModelOption { return "cpu" }
-            if option.id == "thought_level" { return "brain" }
-            return "slider.horizontal.3"
-        }()
+        let iconName = ComposerFormatting.iconForConfigOption(option.id)
         let identifier = isModelOption ? "acp-model-picker" : "acp-config-\(option.id)"
+        let accessibilityLabelText = ComposerFormatting.configAccessibilityLabel(option: option)
 
         switch option.kind {
         case .select(let choices):
@@ -599,93 +820,53 @@ extension SessionDetailView {
                     }
                 }
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: iconName)
-                        .font(.caption.weight(.semibold))
-                    Text(option.selectedChoiceName ?? option.name)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(Color(.systemGray5))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                Image(systemName: iconName)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(Color(.label))
+                    .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+                    .background(Color(.systemGray5))
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
             .menuStyle(.borderlessButton)
+            .tint(.primary)
+            .frame(maxWidth: .infinity)
             .accessibilityIdentifier(identifier)
+            .accessibilityLabel(accessibilityLabelText)
         case .boolean:
+            let isOn = option.currentValue.boolValue ?? false
             Button {
-                let currentValue = option.currentValue.boolValue ?? false
                 sessionViewModel.sendSetConfigOption(
                     configId: option.id,
-                    value: .bool(!currentValue),
+                    value: .bool(!isOn),
                     sessionId: serverViewModel.sessionId,
                     serverId: serverViewModel.id
                 )
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: (option.currentValue.boolValue ?? false) ? "checkmark.circle.fill" : "circle")
-                        .font(.caption.weight(.semibold))
-                    Text(option.name)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background((option.currentValue.boolValue ?? false) ? Color.green.opacity(0.15) : Color(.systemGray5))
-                .foregroundStyle((option.currentValue.boolValue ?? false) ? Color.green : Color.primary)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                Image(systemName: iconName)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(isOn ? Color.green : Color.primary)
+                    .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+                    .background(
+                        isOn
+                            ? ComposerFormatting.backgroundColor(for: .green, colorScheme: colorScheme)
+                            : Color(.systemGray5)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
             .buttonStyle(.plain)
+            .frame(maxWidth: .infinity)
             .accessibilityIdentifier(identifier)
+            .accessibilityLabel(accessibilityLabelText)
         case .unknown:
             EmptyView()
         }
     }
 
     func iconForMode(_ modeId: String?) -> String {
-        guard let modeId = modeId?.lowercased() else { return "slider.horizontal.3" }
-
-        switch modeId {
-        case "plan", "architect":
-            return "list.bullet.clipboard"
-        case "code", "auto-edit":
-            return "chevron.left.forwardslash.chevron.right"
-        case "ask", "chat":
-            return "bubble.left.and.bubble.right"
-        case "yolo", "auto":
-            return "bolt.fill"
-        case "debug":
-            return "ladybug"
-        default:
-            return "slider.horizontal.3"
-        }
+        ComposerFormatting.modeStyle(for: modeId).iconName
     }
 
     func colorForMode(_ modeId: String?) -> Color {
-        guard let modeId = modeId?.lowercased() else { return .blue }
-
-        switch modeId {
-        case "plan", "architect":
-            return .purple
-        case "code", "auto-edit":
-            return .orange
-        case "ask", "chat":
-            return .blue
-        case "yolo", "auto":
-            return .red
-        case "debug":
-            return .green
-        default:
-            return .blue
-        }
+        ComposerFormatting.foregroundColor(for: ComposerFormatting.modeStyle(for: modeId).tone)
     }
-
 }

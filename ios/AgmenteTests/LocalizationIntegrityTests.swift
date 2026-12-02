@@ -179,6 +179,57 @@ final class LocalizationIntegrityTests: XCTestCase {
         XCTAssertFalse(AppLocalization.supportedLanguageCodes.contains("ja"))
     }
 
+    // MARK: - V5 AC-60: Explicit V5 User-Facing & Accessibility Key Allowlist (Strict 8 Languages)
+
+    func testV5_AC60_RequiredKeysExistAndTranslatedAcross8Languages() throws {
+        let localizableCatalogURL = iosRoot.appendingPathComponent("Agmente/Resources/Localizable.xcstrings")
+        let localizableCatalog = try loadCatalog(at: localizableCatalogURL)
+
+        let requiredV5Keys: [String] = [
+            // UX-1
+            "Scroll to latest prompt",
+            "Scroll to bottom",
+            // UX-2
+            "Mode: %@",
+            "Model: %@",
+            "Thinking: %@",
+            "Working Directory",
+            "Slash Commands",
+            "Attach Image",
+            "On",
+            "Off",
+            // UX-3
+            "Copy Full Text",
+            "Select Text",
+            "Copy All",
+            "Copied",
+            "Done",
+            // TD-7
+            "Message Too Large",
+            "Message and images exceed the 12 MB size limit. Please remove some images and try again.",
+            "Message exceeded the server size limit. Please remove some images and try again.",
+            // TD-8
+            "Delete Failed Message",
+            "[Image]",
+        ]
+
+        var missingKeys: [String] = []
+        var subsetCatalog: [String: Any] = [:]
+        for key in requiredV5Keys {
+            if let entry = localizableCatalog[key] {
+                subsetCatalog[key] = entry
+            } else {
+                missingKeys.append(key)
+            }
+        }
+
+        XCTAssertTrue(
+            missingKeys.isEmpty,
+            "AC-60: Missing explicit V5 localization keys in Localizable.xcstrings: \(missingKeys)"
+        )
+        try validateCatalog(subsetCatalog, catalogName: "Localizable.xcstrings (V5 AC-60)")
+    }
+
     // MARK: - Helpers
 
     private func loadCatalog(at url: URL) throws -> [String: Any] {

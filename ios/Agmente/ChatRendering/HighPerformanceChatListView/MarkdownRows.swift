@@ -3,10 +3,13 @@ import UIKit
 import ListViewKit
 import MarkdownView
 
-final class MarkdownRowView: BaseRowView {
+final class MarkdownRowView: BaseRowView, UIContextMenuInteractionDelegate {
     private let style: MarkdownStyle
     private weak var boundScrollView: UIScrollView?
     private var renderedToken: String?
+    private var copyableText: String = ""
+    private var onCopyFullText: ((String) -> Void)?
+    private var onSelectText: ((String) -> Void)?
 
     private let backgroundCard = UIView()
     private let markdownView: MarkdownTextView = {
@@ -22,6 +25,8 @@ final class MarkdownRowView: BaseRowView {
         backgroundCard.layer.cornerRadius = 12
         backgroundCard.layer.cornerCurve = .continuous
         backgroundCard.backgroundColor = style.backgroundColor
+        backgroundCard.isUserInteractionEnabled = true
+        backgroundCard.addInteraction(UIContextMenuInteraction(delegate: self))
         rowContainer.addSubview(backgroundCard)
         backgroundCard.addSubview(markdownView)
     }
@@ -35,14 +40,20 @@ final class MarkdownRowView: BaseRowView {
         _ content: MarkdownTextView.PreprocessedContent,
         renderToken: String,
         accessibleText: String? = nil,
-        onOpenLink: ((String) -> Void)? = nil
+        copyableText: String? = nil,
+        onOpenLink: ((String) -> Void)? = nil,
+        onCopyFullText: ((String) -> Void)? = nil,
+        onSelectText: ((String) -> Void)? = nil
     ) {
         if let accessibleText {
             isAccessibilityElement = true
             accessibilityIdentifier = "acp-markdown-row"
             accessibilityLabel = accessibleText
         }
-        // Always update linkHandler BEFORE renderedToken early return to prevent stale closures on reuse (AC-505).
+        // Always update linkHandler and context-menu state BEFORE renderedToken early return to prevent stale closures on reuse (AC-505 / AC-17).
+        self.copyableText = copyableText ?? accessibleText ?? ""
+        self.onCopyFullText = onCopyFullText
+        self.onSelectText = onSelectText
         if let onOpenLink {
             markdownView.linkHandler = { payload, _, _ in
                 switch payload {
@@ -63,12 +74,47 @@ final class MarkdownRowView: BaseRowView {
     override func prepareForReuse() {
         super.prepareForReuse()
         markdownView.linkHandler = nil
+        copyableText = ""
+        onCopyFullText = nil
+        onSelectText = nil
     }
 
-    /// Exposed for unit testing linkHandler reuse safety (AC-505).
+    private func buildContextMenu() -> UIMenu? {
+        guard !copyableText.isEmpty else { return nil }
+        let textSnapshot = copyableText
+        let copyAction = UIAction(
+            title: AppLocalization.localized("Copy Full Text"),
+            image: UIImage(systemName: "doc.on.doc")
+        ) { [weak self] _ in
+            self?.onCopyFullText?(textSnapshot)
+        }
+        let selectAction = UIAction(
+            title: AppLocalization.localized("Select Text"),
+            image: UIImage(systemName: "text.cursor")
+        ) { [weak self] _ in
+            self?.onSelectText?(textSnapshot)
+        }
+        return UIMenu(title: "", children: [copyAction, selectAction])
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let menu = buildContextMenu() else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+            menu
+        }
+    }
+
+    /// Exposed for unit testing linkHandler & context menu reuse safety (AC-505 / AC-16 / AC-17).
     var markdownViewForTesting: MarkdownTextView {
         markdownView
     }
+    var hasContextMenuInteractionForTesting: Bool {
+        backgroundCard.interactions.contains(where: { $0 is UIContextMenuInteraction })
+    }
+    func contextMenuForTesting() -> UIMenu? { buildContextMenu() }
 
     override func layoutSubviews() {
         super.layoutSubviews()

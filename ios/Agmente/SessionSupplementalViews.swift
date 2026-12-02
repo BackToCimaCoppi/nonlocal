@@ -488,3 +488,133 @@ struct PixelBot: View {
         }
     }
 }
+
+// MARK: - Native Read-Only Text Selection Sheet (UX-3)
+
+#if canImport(UIKit)
+import UIKit
+
+struct ReadOnlySelectableTextView: UIViewRepresentable {
+    let text: String
+
+    func makeUIView(context: Context) -> UITextView {
+        let textView = UITextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isScrollEnabled = true
+        textView.alwaysBounceVertical = true
+        textView.backgroundColor = .clear
+        textView.font = .preferredFont(forTextStyle: .body)
+        textView.textColor = .label
+        textView.textContainerInset = UIEdgeInsets(top: 14, left: 12, bottom: 14, right: 12)
+        textView.dataDetectorTypes = []
+        textView.accessibilityIdentifier = "acp-text-selection-view"
+        textView.text = text
+        return textView
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if uiView.text != text {
+            uiView.text = text
+        }
+        uiView.isEditable = false
+        uiView.isSelectable = true
+        uiView.accessibilityIdentifier = "acp-text-selection-view"
+    }
+}
+#endif
+
+struct TextSelectionSheet: View {
+    let text: String
+    let onCopyAll: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var showSheetCopiedToast = false
+    @State private var toastTask: Task<Void, Never>?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color(.systemGray6)
+                    .ignoresSafeArea()
+
+                Group {
+                    #if canImport(UIKit)
+                    ReadOnlySelectableTextView(text: text)
+                    #else
+                    ScrollView {
+                        Text(text)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                    }
+                    #endif
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color(.systemBackground))
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .navigationTitle(String(localized: "Select Text"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(String(localized: "Copy All")) {
+                        onCopyAll()
+                        triggerCopiedToast()
+                    }
+                    .accessibilityIdentifier("acp-text-selection-copy-all")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(String(localized: "Done")) {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .accessibilityIdentifier("acp-text-selection-done")
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if showSheetCopiedToast {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                        Text("Copied")
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+                    .padding(.bottom, 20)
+                    .accessibilityIdentifier("acp-copied-toast")
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+        }
+        .presentationDragIndicator(.visible)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("acp-text-selection-sheet")
+        .onDisappear {
+            toastTask?.cancel()
+            toastTask = nil
+        }
+    }
+
+    private func triggerCopiedToast() {
+        toastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.18)) {
+            showSheetCopiedToast = true
+        }
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) {
+                showSheetCopiedToast = false
+            }
+        }
+    }
+}

@@ -1,7 +1,7 @@
 #if canImport(UIKit)
 import UIKit
 
-final class SystemRowView: BaseRowView {
+final class SystemRowView: BaseRowView, UIContextMenuInteractionDelegate {
     var text: String = "" {
         didSet {
             label.text = text
@@ -13,6 +13,8 @@ final class SystemRowView: BaseRowView {
     private let card = UIView()
     private let iconView = UIImageView()
     private let label = UILabel()
+    private var onCopyFullText: ((String) -> Void)?
+    private var onSelectText: ((String) -> Void)?
 
     init(isError: Bool) {
         self.isError = isError
@@ -20,6 +22,8 @@ final class SystemRowView: BaseRowView {
 
         card.layer.cornerCurve = .continuous
         card.backgroundColor = isError ? UIColor.systemRed.withAlphaComponent(0.10) : UIColor.systemGray5
+        card.isUserInteractionEnabled = true
+        card.addInteraction(UIContextMenuInteraction(delegate: self))
 
         iconView.image = UIImage(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle")
         iconView.tintColor = isError ? .systemRed : .secondaryLabel
@@ -38,6 +42,58 @@ final class SystemRowView: BaseRowView {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    func configure(
+        text: String,
+        onCopyFullText: ((String) -> Void)? = nil,
+        onSelectText: ((String) -> Void)? = nil
+    ) {
+        self.text = text
+        self.onCopyFullText = onCopyFullText
+        self.onSelectText = onSelectText
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        text = ""
+        onCopyFullText = nil
+        onSelectText = nil
+    }
+
+    private func buildContextMenu() -> UIMenu? {
+        guard !text.isEmpty else { return nil }
+        let textSnapshot = text
+        let copyAction = UIAction(
+            title: AppLocalization.localized("Copy Full Text"),
+            image: UIImage(systemName: "doc.on.doc")
+        ) { [weak self] _ in
+            self?.onCopyFullText?(textSnapshot)
+        }
+        let selectAction = UIAction(
+            title: AppLocalization.localized("Select Text"),
+            image: UIImage(systemName: "text.cursor")
+        ) { [weak self] _ in
+            self?.onSelectText?(textSnapshot)
+        }
+        return UIMenu(title: "", children: [copyAction, selectAction])
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let menu = buildContextMenu() else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+            menu
+        }
+    }
+
+    // MARK: - Testing Accessors
+
+    var hasContextMenuInteractionForTesting: Bool {
+        card.interactions.contains(where: { $0 is UIContextMenuInteraction })
+    }
+    func contextMenuForTesting() -> UIMenu? { buildContextMenu() }
 
     static func estimatedHeight(for text: String, width: CGFloat) -> CGFloat {
         let maxWidth = max(0, width - 16)

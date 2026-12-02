@@ -3,7 +3,7 @@ import MarkdownParser
 import MarkdownView
 
 final class ChatMarkdownPackageCache {
-    static let shared = ChatMarkdownPackageCache(maxEntries: 192)
+    static let shared = ChatMarkdownPackageCache(maxEntries: 320)
 
     private struct CacheEntry {
         let contentHash: Int
@@ -12,13 +12,38 @@ final class ChatMarkdownPackageCache {
         let package: MarkdownTextView.PreprocessedContent
     }
 
-    private let maxEntries: Int
+    let maxEntries: Int
     private var cache: [String: CacheEntry] = [:]
     private var recencyOrder: [String] = []
     private let lock = NSLock()
 
-    init(maxEntries: Int = 192) {
+    init(maxEntries: Int = 320) {
         self.maxEntries = max(1, maxEntries)
+    }
+
+    func contains(
+        entryID: String,
+        content: String,
+        theme: MarkdownTheme,
+        themeIdentity: Int? = nil,
+        preprocessPathLinks: Bool = false
+    ) -> Bool {
+        let contentHash = content.hashValue
+        let resolvedThemeIdentity = themeIdentity ?? Self.themeIdentity(for: theme)
+        let cacheKey = preprocessPathLinks ? "\(entryID)#pathLinks" : entryID
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard let cached = cache[cacheKey] else { return false }
+        return cached.contentHash == contentHash
+            && cached.themeIdentity == resolvedThemeIdentity
+            && cached.preprocessPathLinks == preprocessPathLinks
+    }
+
+    var cachedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache.count
     }
 
     static func themeIdentity(for theme: MarkdownTheme) -> Int {

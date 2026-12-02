@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 final class AgmenteUITests: XCTestCase {
@@ -56,83 +57,16 @@ final class AgmenteUITests: XCTestCase {
         }
     }
 
-    // SC-AC-061: Default toolbar, slash autocomplete, background disconnect recovery, clean transcript & rename E2E.
+    // SC-AC-061 & V5 AC-54 / AC-55 / AC-56: Non-scrolling 3-tier composer, zero-drift fixed-width footer,
+    // dual-track usage badge, slash autocomplete, background disconnect recovery, clean transcript & rename E2E.
     @MainActor
     func testACPBridgeToolbarAndReconnectFlow() throws {
         guard let config = acpE2EConfigurationOrFail() else {
             return
         }
 
-        let app = makeApp()
-        addUIInterruptionMonitor(withDescription: "System Alerts") { alert in
-            let allowButtons = ["Allow", "OK", "Continue", "允许", "Erlauben", "Weiter", "Autoriser", "Permitir", "허용", "Разрешить"]
-            for label in allowButtons where alert.buttons[label].exists {
-                alert.buttons[label].tap()
-                return true
-            }
-            if alert.buttons.firstMatch.exists {
-                alert.buttons.firstMatch.tap()
-                return true
-            }
-            return false
-        }
-
-        app.launch()
-        app.tap()
-
-        let addServerButton = app.buttons[E2E.emptyStateAddServerButtonId]
-        XCTAssertTrue(
-            addServerButton.waitForExistence(timeout: 20),
-            "Expected clean first-run server list state. Ensure pre-run uninstall happened. UI:\n\(app.debugDescription)"
-        )
-        addServerButton.tap()
-
-        let nameField = app.textFields["ServerNameField"]
-        XCTAssertTrue(nameField.waitForExistence(timeout: 8))
-        replaceText(in: nameField, with: "Nonlocal ACP E2E")
-
-        let protocolPicker = app.segmentedControls["ProtocolPicker"]
-        if protocolPicker.waitForExistence(timeout: 4), protocolPicker.buttons["ws"].exists {
-            protocolPicker.buttons["ws"].tap()
-        }
-
-        let hostField = app.textFields["HostField"]
-        XCTAssertTrue(hostField.waitForExistence(timeout: 8))
-        replaceText(in: hostField, with: config.host)
-
-        let tokenField = app.secureTextFields["TokenField"].exists
-            ? app.secureTextFields["TokenField"]
-            : app.textFields["TokenField"]
-        XCTAssertTrue(tokenField.waitForExistence(timeout: 8))
-        replaceText(in: tokenField, with: config.token)
-
-        let cwdField = app.textFields["WorkingDirectoryField"]
-        if !cwdField.isHittable {
-            app.swipeUp()
-        }
-        XCTAssertTrue(cwdField.waitForExistence(timeout: 8))
-        replaceText(in: cwdField, with: config.cwd)
-
-        let toolbarSaveButton = app.buttons[E2E.saveToolbarButtonId].exists
-            ? app.buttons[E2E.saveToolbarButtonId]
-            : app.navigationBars.buttons["Save"]
-        if toolbarSaveButton.waitForExistence(timeout: 8) {
-            XCTAssertTrue(waitForEnabled(toolbarSaveButton, timeout: 8))
-            toolbarSaveButton.tap()
-        } else {
-            let inlineSaveButton = app.buttons["SaveServerButton"]
-            XCTAssertTrue(inlineSaveButton.waitForExistence(timeout: 8))
-            XCTAssertTrue(waitForEnabled(inlineSaveButton, timeout: 8))
-            inlineSaveButton.tap()
-        }
-        // Direct save without secondary confirmation modal (SD-1.5)
-        XCTAssertFalse(app.buttons[E2E.summaryConfirmButtonId].waitForExistence(timeout: 2), "serverSummaryConfirmButton must not appear")
-
-        let newSessionButton = app.buttons["newSessionButton"]
-        XCTAssertTrue(newSessionButton.waitForExistence(timeout: 45))
-        XCTAssertTrue(waitForEnabled(newSessionButton, timeout: 45))
-        newSessionButton.tap()
-        confirmNewSessionSheetIfPresented(in: app)
+        let app = launchAppWithSystemAlertMonitor()
+        connectAndCreateSession(in: app, config: config, serverName: "Nonlocal ACP E2E")
 
         let composer = app.descendants(matching: .any).matching(identifier: "acp-prompt-editor").firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 30), "ACP prompt editor missing")
@@ -140,64 +74,116 @@ final class AgmenteUITests: XCTestCase {
         let toolbar = app.descendants(matching: .any).matching(identifier: "acp-composer-toolbar").firstMatch
         XCTAssertTrue(toolbar.waitForExistence(timeout: 15), "acp-composer-toolbar missing")
 
-        let modelPicker = app.descendants(matching: .any).matching(identifier: "acp-model-picker").firstMatch
-        XCTAssertTrue(modelPicker.waitForExistence(timeout: 15), "acp-model-picker missing")
-        var modelMatched = false
-        let modelDeadline = Date().addingTimeInterval(10)
-        while Date() < modelDeadline {
-            let combined = modelPicker.label + " " + modelPicker.staticTexts.allElementsBoundByIndex.map(\.label).joined(separator: " ")
-            if combined.contains("Gemini 4 Hydrogen") {
-                modelMatched = true
-                break
-            }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        }
-        XCTAssertTrue(modelMatched, "Expected acp-model-picker to display Gemini 4 Hydrogen, got '\(modelPicker.label)'")
-
         let modePicker = app.descendants(matching: .any).matching(identifier: "acp-mode-picker").firstMatch
-        XCTAssertTrue(modePicker.waitForExistence(timeout: 10), "acp-mode-picker missing")
-
+        let modelPicker = app.descendants(matching: .any).matching(identifier: "acp-model-picker").firstMatch
         let thoughtPicker = app.descendants(matching: .any).matching(identifier: "acp-config-thought_level").firstMatch
         let cwdButton = app.descendants(matching: .any).matching(identifier: "acp-cwd-button").firstMatch
         let commandsButton = app.descendants(matching: .any).matching(identifier: "acp-commands-button").firstMatch
         let imageButton = app.descendants(matching: .any).matching(identifier: "acp-image-button").firstMatch
+        let footerThought = app.descendants(matching: .any).matching(identifier: "acp-footer-thought").firstMatch
         let usageBadge = app.descendants(matching: .any).matching(identifier: "acp-usage-badge").firstMatch
-        XCTAssertTrue(commandsButton.waitForExistence(timeout: 10), "Expected acp-commands-button after available_commands_update")
-        XCTAssertTrue(usageBadge.waitForExistence(timeout: 10), "Expected acp-usage-badge after usage_update")
 
-        try postControl(to: config.controlURL, path: "/capture-toolbar-screenshot")
-        let shotAttachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        shotAttachment.name = "toolbar"
-        shotAttachment.lifetime = .keepAlways
-        add(shotAttachment)
+        // AC-54: All 8 legacy controls + acp-footer-thought directly inside window horizontal viewport without any swipeLeft.
+        XCTAssertTrue(modePicker.waitForExistence(timeout: 10), "AC-54: acp-mode-picker missing")
+        XCTAssertTrue(modelPicker.waitForExistence(timeout: 15), "AC-54: acp-model-picker missing")
+        XCTAssertTrue(thoughtPicker.waitForExistence(timeout: 10), "AC-54: acp-config-thought_level missing")
+        XCTAssertTrue(cwdButton.waitForExistence(timeout: 10), "AC-54: acp-cwd-button missing")
+        XCTAssertTrue(commandsButton.waitForExistence(timeout: 10), "AC-54: Expected acp-commands-button after available_commands_update")
+        XCTAssertTrue(imageButton.waitForExistence(timeout: 10), "AC-54: acp-image-button missing")
+        XCTAssertTrue(footerThought.waitForExistence(timeout: 10), "AC-54: acp-footer-thought missing")
+        XCTAssertTrue(usageBadge.waitForExistence(timeout: 10), "AC-54: acp-usage-badge must be permanently mounted in footer")
 
-        assertSingleRowHeight(toolbar, name: "acp-composer-toolbar")
-        assertSingleRowHeight(modePicker, name: "acp-mode-picker")
-        assertSingleRowHeight(modelPicker, name: "acp-model-picker")
-        assertSingleRowHeight(thoughtPicker, name: "acp-config-thought_level")
+        let modelMatched = waitForCondition(timeout: 10) {
+            self.combinedAccessibilityText(of: modelPicker).contains("Gemini 4 Hydrogen")
+        }
+        XCTAssertTrue(
+            modelMatched,
+            "AC-54: Expected acp-model-picker label to contain 'Gemini 4 Hydrogen', got '\(combinedAccessibilityText(of: modelPicker))'"
+        )
 
         let windowFrame = app.windows.firstMatch.frame
-        for (name, element) in [
-            ("acp-cwd-button", cwdButton),
-            ("acp-commands-button", commandsButton),
-            ("acp-image-button", imageButton),
-        ] where element.exists && !element.frame.isEmpty {
-            assertSingleRowHeight(element, name: name)
-        }
+        assertDirectlyVisibleInViewport(toolbar, name: "acp-composer-toolbar", windowFrame: windowFrame)
+        assertDirectlyVisibleInViewport(modePicker, name: "acp-mode-picker", windowFrame: windowFrame)
+        assertDirectlyVisibleInViewport(modelPicker, name: "acp-model-picker", windowFrame: windowFrame)
+        assertDirectlyVisibleInViewport(thoughtPicker, name: "acp-config-thought_level", windowFrame: windowFrame)
+        assertDirectlyVisibleInViewport(cwdButton, name: "acp-cwd-button", windowFrame: windowFrame)
+        assertDirectlyVisibleInViewport(commandsButton, name: "acp-commands-button", windowFrame: windowFrame)
+        assertDirectlyVisibleInViewport(imageButton, name: "acp-image-button", windowFrame: windowFrame)
+        assertDirectlyVisibleInViewport(footerThought, name: "acp-footer-thought", windowFrame: windowFrame)
+        assertDirectlyVisibleInViewport(usageBadge, name: "acp-usage-badge", windowFrame: windowFrame)
 
-        toolbar.swipeLeft()
-        if !usageBadge.isHittable {
-            toolbar.swipeLeft()
-        }
-        XCTAssertTrue(usageBadge.exists && usageBadge.frame.width > 0, "acp-usage-badge not reachable after swipe")
-        XCTAssertTrue(
-            usageBadge.frame.minX < windowFrame.maxX && usageBadge.frame.maxX > 0,
-            "acp-usage-badge expected inside viewport after swipeLeft, frame=\(usageBadge.frame), window=\(windowFrame)"
+        // AC-54: Before usage_update arrives, acp-usage-badge.value must be "—"
+        XCTAssertEqual(
+            usageBadge.value as? String,
+            "—",
+            "AC-54: Expected acp-usage-badge.value == '—' before usage_update, got '\(String(describing: usageBadge.value))'"
         )
-        assertSingleRowHeight(usageBadge, name: "acp-usage-badge")
-        assertSingleRowHeight(cwdButton, name: "acp-cwd-button")
-        assertSingleRowHeight(commandsButton, name: "acp-commands-button")
-        assertSingleRowHeight(imageButton, name: "acp-image-button")
+
+        // AC-55: Record baseline frames for fixed-width footer cells, switch to short model & empty thought, assert zero drift.
+        let baselineThoughtFrame = footerThought.frame
+        let baselineUsageFrame = usageBadge.frame
+
+        try postControl(to: config.controlURL, path: "/set-short-model-and-empty-thought")
+        let switchedToShortModel = waitForCondition(timeout: 10) {
+            let modelText = self.combinedAccessibilityText(of: modelPicker)
+            let thoughtEmpty = !thoughtPicker.exists
+                || (footerThought.value as? String) == "—"
+                || self.combinedAccessibilityText(of: footerThought).contains("—")
+            return modelText.contains("GPT-5") && thoughtEmpty
+        }
+        XCTAssertTrue(
+            switchedToShortModel,
+            "AC-55: Expected model to switch to GPT-5 and thought to empty state, model='\(combinedAccessibilityText(of: modelPicker))', thought='\(combinedAccessibilityText(of: footerThought))'"
+        )
+        assertZeroHorizontalDrift(
+            current: footerThought.frame,
+            baseline: baselineThoughtFrame,
+            name: "AC-55: acp-footer-thought after short model & empty thought"
+        )
+        assertZeroHorizontalDrift(
+            current: usageBadge.frame,
+            baseline: baselineUsageFrame,
+            name: "AC-55: acp-usage-badge after short model & empty thought"
+        )
+
+        // AC-56: Emit real usage_update, assert dual-track .value == "42%" (no "$") and .label retains tokens & cost, plus zero drift & screenshot.
+        try postControl(to: config.controlURL, path: "/emit-usage-update")
+        let usageUpdated = waitForCondition(timeout: 10) {
+            (usageBadge.value as? String) == "42%"
+        }
+        XCTAssertTrue(
+            usageUpdated,
+            "AC-56: Expected acp-usage-badge.value == '42%' after usage_update, got '\(String(describing: usageBadge.value))'"
+        )
+        let usageValue = (usageBadge.value as? String) ?? ""
+        XCTAssertNotEqual(usageValue, "—", "AC-56: acp-usage-badge.value must update from placeholder")
+        XCTAssertFalse(usageValue.contains("$"), "AC-56: acp-usage-badge.value must not contain currency symbol, got '\(usageValue)'")
+
+        let usageLabel = usageBadge.label
+        let hasTokenInfo = (usageLabel.contains("42000") || usageLabel.contains("42,000") || usageLabel.contains("42"))
+            && (usageLabel.contains("100000") || usageLabel.contains("100,000"))
+        let hasCostInfo = usageLabel.contains("$0.0012") || usageLabel.contains("0.0012")
+        XCTAssertTrue(
+            hasTokenInfo && hasCostInfo,
+            "AC-56: Expected acp-usage-badge.label to retain token counts and $0.0012 cost, got '\(usageLabel)'"
+        )
+
+        assertZeroHorizontalDrift(
+            current: footerThought.frame,
+            baseline: baselineThoughtFrame,
+            name: "AC-55: acp-footer-thought after usage_update"
+        )
+        assertZeroHorizontalDrift(
+            current: usageBadge.frame,
+            baseline: baselineUsageFrame,
+            name: "AC-55: acp-usage-badge after usage_update"
+        )
+
+        try postControl(to: config.controlURL, path: "/capture-named-screenshot?name=v5-ux2-composer.png")
+        let shotAttachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shotAttachment.name = "v5-ux2-composer"
+        shotAttachment.lifetime = .keepAlways
+        add(shotAttachment)
 
         try verifySlashAutocompleteFlow(
             in: app,
@@ -294,20 +280,19 @@ final class AgmenteUITests: XCTestCase {
             "Expected renamed session title 'E2E Renamed' to appear after nonlocal/rename_session"
         )
 
-        // MC-AC-7: Verify mode & command pills survive reconnect (and reopening from session list without session/load)
+        // MC-AC-7: Verify mode & command buttons survive reconnect directly inside viewport (no horizontal swipe).
+        let reconnectedWindowFrame = app.windows.firstMatch.frame
         let reconnectedToolbar = app.descendants(matching: .any).matching(identifier: "acp-composer-toolbar").firstMatch
         XCTAssertTrue(reconnectedToolbar.waitForExistence(timeout: 10), "acp-composer-toolbar missing after reconnect")
+        assertDirectlyVisibleInViewport(reconnectedToolbar, name: "acp-composer-toolbar-after-reconnect", windowFrame: reconnectedWindowFrame)
+
         let reconnectedModePicker = app.descendants(matching: .any).matching(identifier: "acp-mode-picker").firstMatch
         XCTAssertTrue(reconnectedModePicker.waitForExistence(timeout: 10), "acp-mode-picker missing after reconnect")
-        assertSingleRowHeight(reconnectedModePicker, name: "acp-mode-picker-after-reconnect")
+        assertDirectlyVisibleInViewport(reconnectedModePicker, name: "acp-mode-picker-after-reconnect", windowFrame: reconnectedWindowFrame)
+
         let reconnectedCommandsButton = app.descendants(matching: .any).matching(identifier: "acp-commands-button").firstMatch
         XCTAssertTrue(reconnectedCommandsButton.waitForExistence(timeout: 10), "acp-commands-button missing after reconnect")
-        if reconnectedCommandsButton.frame.isEmpty {
-            reconnectedToolbar.swipeLeft()
-        }
-        if !reconnectedCommandsButton.frame.isEmpty {
-            assertSingleRowHeight(reconnectedCommandsButton, name: "acp-commands-button-after-reconnect")
-        }
+        assertDirectlyVisibleInViewport(reconnectedCommandsButton, name: "acp-commands-button-after-reconnect", windowFrame: reconnectedWindowFrame)
 
         // Navigate back to session list and reopen E2E Renamed (triggers openSession -> setActiveSession without session/load)
         let backButton = app.navigationBars.buttons.element(boundBy: 0)
@@ -321,22 +306,323 @@ final class AgmenteUITests: XCTestCase {
                 reconnectedToolbar.waitForExistence(timeout: 15),
                 "Expected acp-composer-toolbar after reopening synced session"
             )
+            let reopenedWindowFrame = app.windows.firstMatch.frame
+            assertDirectlyVisibleInViewport(reconnectedToolbar, name: "acp-composer-toolbar-after-reopen", windowFrame: reopenedWindowFrame)
+
             XCTAssertTrue(
                 reconnectedModePicker.waitForExistence(timeout: 10),
                 "Expected acp-mode-picker after reopening synced session"
             )
-            assertSingleRowHeight(reconnectedModePicker, name: "acp-mode-picker-after-reopen")
+            assertDirectlyVisibleInViewport(reconnectedModePicker, name: "acp-mode-picker-after-reopen", windowFrame: reopenedWindowFrame)
+
             XCTAssertTrue(
                 reconnectedCommandsButton.waitForExistence(timeout: 10),
                 "Expected acp-commands-button after reopening synced session"
             )
-            if reconnectedCommandsButton.frame.isEmpty {
-                reconnectedToolbar.swipeLeft()
-            }
-            if !reconnectedCommandsButton.frame.isEmpty {
-                assertSingleRowHeight(reconnectedCommandsButton, name: "acp-commands-button-after-reopen")
+            assertDirectlyVisibleInViewport(reconnectedCommandsButton, name: "acp-commands-button-after-reopen", windowFrame: reopenedWindowFrame)
+        }
+    }
+
+    // V5 AC-57 / AC-58 / AC-59 (CASE-UI-UX1-UX3-TD8-CHAT):
+    // UX-1 two-beat floating scroll buttons + anti-pull during active streaming,
+    // UX-3 language-decoupled long-press whole-reply copy & selection sheet on Mermaid reply,
+    // TD-8 online failure injection + horizontal delete/retry buttons + non-resurrection after reopen.
+    @MainActor
+    func testV5_UX1_UX3_TD8_EndToEndFlow() throws {
+        guard let config = acpE2EConfigurationOrFail() else {
+            return
+        }
+
+        let app = launchAppWithSystemAlertMonitor()
+        connectAndCreateSession(in: app, config: config, serverName: "V5 Chat E2E")
+
+        let composer = app.descendants(matching: .any).matching(identifier: "acp-prompt-editor").firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 30), "ACP prompt editor missing")
+        let toolbar = app.descendants(matching: .any).matching(identifier: "acp-composer-toolbar").firstMatch
+        XCTAssertTrue(toolbar.waitForExistence(timeout: 15), "acp-composer-toolbar missing")
+        let sendButton = app.descendants(matching: .any).matching(identifier: "acp-send-button").firstMatch
+        XCTAssertTrue(sendButton.waitForExistence(timeout: 10), "acp-send-button missing")
+
+        // STEP-01: Enable streaming-mermaid mode and send a multi-line long prompt (>52pt height).
+        try postControl(to: config.controlURL, path: "/mode/streaming-mermaid")
+        composer.tap()
+        let longPrompt = [
+            "V5_LONG_PROMPT_LINE_1: Multi-line prompt for UX-1 landing geometry.",
+            "V5_LONG_PROMPT_LINE_2: Ensuring bubble height strictly exceeds 52pt.",
+            "V5_LONG_PROMPT_LINE_3: Additional wrapped context for scroll verification.",
+            "V5_LONG_PROMPT_TAIL_MARKER"
+        ].joined(separator: "\n")
+        composer.typeText(longPrompt)
+        XCTAssertTrue(waitForEnabled(sendButton, timeout: 10), "STEP-01: Expected acp-send-button enabled")
+        sendButton.tap()
+
+        let tailRowPredicate = NSPredicate(
+            format: "identifier == %@ AND label CONTAINS %@",
+            "acp-markdown-row",
+            "MERMAID_TAIL_MARKER"
+        )
+        let tailRow = app.descendants(matching: .any).matching(tailRowPredicate).firstMatch
+        XCTAssertTrue(
+            tailRow.waitForExistence(timeout: 25),
+            "STEP-01: Expected multi-screen Mermaid reply with MERMAID_TAIL_MARKER to render"
+        )
+        let isActivelyStreaming = waitForCondition(timeout: 5) {
+            (sendButton.value as? String) == "stop"
+        }
+        XCTAssertTrue(isActivelyStreaming, "STEP-01: Expected turn to remain actively streaming (sendButton.value == 'stop')")
+
+        // STEP-02 (AC-57): Two-beat floating button visibility, geometry, jump & active-stream anti-pull.
+        let promptButton = app.descendants(matching: .any).matching(identifier: "acp-scroll-to-last-prompt-button").firstMatch
+        let bottomButton = app.descendants(matching: .any).matching(identifier: "acp-scroll-to-bottom-button").firstMatch
+
+        // 1. At bottom: prompt jump button visible above composer toolbar, bottom button hidden.
+        XCTAssertTrue(
+            promptButton.waitForExistence(timeout: 10),
+            "AC-57: Expected acp-scroll-to-last-prompt-button visible when at bottom of multi-screen reply"
+        )
+        XCTAssertLessThan(
+            promptButton.frame.maxY,
+            toolbar.frame.minY,
+            "AC-57: acp-scroll-to-last-prompt-button must sit strictly above composer toolbar: button=\(promptButton.frame), toolbar=\(toolbar.frame)"
+        )
+        XCTAssertFalse(
+            bottomButton.exists,
+            "AC-57: acp-scroll-to-bottom-button must not exist when already at bottom"
+        )
+
+        // 2. Slightly scroll upward away from bottom (still >24pt from prompt target): both buttons visible, stacked vertically.
+        let window = app.windows.firstMatch
+        let startCoord = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        let endCoord = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.55))
+        startCoord.press(forDuration: 0.05, thenDragTo: endCoord)
+
+        var bothButtonsVisible = waitForCondition(timeout: 5) {
+            promptButton.exists && bottomButton.exists
+        }
+        if !bothButtonsVisible {
+            let retryEnd = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+            startCoord.press(forDuration: 0.05, thenDragTo: retryEnd)
+            bothButtonsVisible = waitForCondition(timeout: 5) {
+                promptButton.exists && bottomButton.exists
             }
         }
+        XCTAssertTrue(
+            bothButtonsVisible,
+            "AC-57: Expected both acp-scroll-to-last-prompt-button and acp-scroll-to-bottom-button after slight upward scroll"
+        )
+        XCTAssertLessThan(
+            promptButton.frame.maxY,
+            bottomButton.frame.minY,
+            "AC-57: Expected promptButton above bottomButton without overlap: prompt=\(promptButton.frame), bottom=\(bottomButton.frame)"
+        )
+
+        // 3. Tap prompt jump button, then append 3 streaming chunks and finish turn; verify viewport is NOT pulled back to bottom.
+        promptButton.tap()
+        XCTAssertTrue(
+            waitForNonExistence(promptButton, timeout: 8),
+            "AC-57: Expected acp-scroll-to-last-prompt-button to auto-hide after jumping to latest prompt target"
+        )
+        XCTAssertTrue(
+            bottomButton.exists,
+            "AC-57: Expected acp-scroll-to-bottom-button to remain visible after jumping up to latest prompt"
+        )
+
+        try postControl(to: config.controlURL, path: "/stream-append-and-finish")
+        let turnCompleted = waitForCondition(timeout: 15) {
+            (sendButton.value as? String) == "send"
+        }
+        XCTAssertTrue(turnCompleted, "AC-57: Expected streaming turn to complete after /stream-append-and-finish")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+
+        XCTAssertFalse(
+            promptButton.exists,
+            "AC-57: acp-scroll-to-last-prompt-button must stay hidden near target prompt after streaming completes"
+        )
+        XCTAssertTrue(
+            bottomButton.exists,
+            "AC-57: acp-scroll-to-bottom-button must remain visible (viewport must not be pulled back to bottom during active streaming)"
+        )
+
+        try postControl(to: config.controlURL, path: "/capture-named-screenshot?name=v5-ux1-after-jump.png")
+        let jumpAttachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        jumpAttachment.name = "v5-ux1-after-jump"
+        jumpAttachment.lifetime = .keepAlways
+        add(jumpAttachment)
+
+        // STEP-03 (AC-58): Language-decoupled long-press on Mermaid reply markdown row -> Copy Full Text + Select Text sheet.
+        let copyFullTextLabels = [
+            "Copy Full Text",
+            "复制全文",
+            "複製全文",
+            "전체 복사",
+            "Скопировать весь текст",
+            "Copiar texto completo",
+            "Copier tout le texte",
+            "Vollständigen Text kopieren"
+        ]
+        let selectTextLabels = [
+            "Select Text",
+            "选择部分文字",
+            "選擇部分文字",
+            "텍스트 선택",
+            "Выбрать текст",
+            "Seleccionar texto",
+            "Sélectionner du texte",
+            "Text auswählen"
+        ]
+
+        guard let visibleMarkdownRow = findVisibleMarkdownRow(in: app, above: toolbar) else {
+            XCTFail("AC-58: Could not locate a visible acp-markdown-row card inside chat viewport")
+            return
+        }
+
+        // 1. Long-press card -> verify both menu items -> tap Copy Full Text -> verify toast & full Markdown clipboard.
+        try postControl(to: config.controlURL, path: "/clear-sim-pasteboard")
+        longPressVisibleCenter(of: visibleMarkdownRow, in: app, above: toolbar)
+
+        let copyMenuItem = findMenuItem(in: app, labels: copyFullTextLabels, timeout: 6)
+        let selectMenuItemPreview = findMenuItem(in: app, labels: selectTextLabels, timeout: 3)
+        XCTAssertNotNil(copyMenuItem, "AC-58: Expected Copy Full Text context menu item")
+        XCTAssertNotNil(selectMenuItemPreview, "AC-58: Expected Select Text context menu item")
+        copyMenuItem?.tap()
+
+        let copiedToast = app.descendants(matching: .any).matching(identifier: "acp-copied-toast").firstMatch
+        XCTAssertTrue(copiedToast.waitForExistence(timeout: 6), "AC-58: Expected acp-copied-toast after tapping Copy Full Text")
+
+        var observedClipboard = ""
+        let clipboardHasWholeReply = waitForCondition(timeout: 4) {
+            let text = self.readSimulatorPasteboard(controlURL: config.controlURL)
+            observedClipboard = text
+            guard !text.isEmpty else { return false }
+            return text.contains("PARAGRAPH_01")
+                && text.contains("```mermaid")
+                && text.contains("A[Start] --> B[End]")
+                && text.contains("MERMAID_TAIL_MARKER")
+        }
+        XCTAssertTrue(
+            clipboardHasWholeReply,
+            "AC-58: Clipboard must contain full raw Markdown across Mermaid split (PARAGRAPH_01, ```mermaid, MERMAID_TAIL_MARKER), got length=\(observedClipboard.count)"
+        )
+
+        // 2. Long-press card again -> tap Select Text -> verify acp-text-selection-sheet & full raw Markdown -> Done.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        guard let visibleMarkdownRowAgain = findVisibleMarkdownRow(in: app, above: toolbar) else {
+            XCTFail("AC-58: Could not relocate visible acp-markdown-row card for Select Text")
+            return
+        }
+        longPressVisibleCenter(of: visibleMarkdownRowAgain, in: app, above: toolbar)
+        guard let selectMenuItem = findMenuItem(in: app, labels: selectTextLabels, timeout: 6) else {
+            XCTFail("AC-58: Expected Select Text context menu item on second long-press")
+            return
+        }
+        selectMenuItem.tap()
+
+        let selectionSheet = app.descendants(matching: .any).matching(identifier: "acp-text-selection-sheet").firstMatch
+        let selectionCopyAll = app.descendants(matching: .any).matching(identifier: "acp-text-selection-copy-all").firstMatch
+        let selectionDone = app.descendants(matching: .any).matching(identifier: "acp-text-selection-done").firstMatch
+        let selectionView = app.descendants(matching: .any).matching(identifier: "acp-text-selection-view").firstMatch
+
+        XCTAssertTrue(selectionSheet.waitForExistence(timeout: 8), "AC-58: Expected acp-text-selection-sheet")
+        XCTAssertTrue(selectionCopyAll.waitForExistence(timeout: 5), "AC-58: Expected acp-text-selection-copy-all")
+        XCTAssertTrue(selectionDone.waitForExistence(timeout: 5), "AC-58: Expected acp-text-selection-done")
+        XCTAssertTrue(selectionView.waitForExistence(timeout: 5), "AC-58: Expected acp-text-selection-view")
+
+        let selectionText = (selectionView.value as? String) ?? selectionView.label
+        XCTAssertTrue(
+            selectionText.contains("PARAGRAPH_01")
+                && selectionText.contains("```mermaid")
+                && selectionText.contains("A[Start] --> B[End]")
+                && selectionText.contains("MERMAID_TAIL_MARKER"),
+            "AC-58: Expected acp-text-selection-view to contain full raw Markdown including ```mermaid and MERMAID_TAIL_MARKER, got length=\(selectionText.count)"
+        )
+
+        try postControl(to: config.controlURL, path: "/capture-named-screenshot?name=v5-ux3-selection-sheet.png")
+        let selectionAttachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        selectionAttachment.name = "v5-ux3-selection-sheet"
+        selectionAttachment.lifetime = .keepAlways
+        add(selectionAttachment)
+
+        selectionDone.tap()
+        XCTAssertTrue(
+            waitForNonExistence(selectionSheet, timeout: 6),
+            "AC-58: Expected acp-text-selection-sheet to dismiss after tapping acp-text-selection-done"
+        )
+
+        // STEP-04 (AC-59): Stay online -> inject send failure -> verify horizontal delete/retry buttons -> delete -> exit & reopen without resurrection.
+        XCTAssertTrue(composer.waitForExistence(timeout: 8), "AC-59: Expected chat composer after closing selection sheet")
+        try postControl(to: config.controlURL, path: "/mode/inject-send-failure")
+
+        let failedPromptMarker = "V5_TD8_FAIL_PROMPT_MARKER"
+        clearPromptEditor(composer, app: app)
+        composer.tap()
+        composer.typeText(failedPromptMarker)
+        XCTAssertTrue(waitForEnabled(sendButton, timeout: 10), "AC-59: Expected acp-send-button enabled while connected online")
+        sendButton.tap()
+
+        if bottomButton.waitForExistence(timeout: 2), bottomButton.isHittable {
+            bottomButton.tap()
+        }
+
+        let deletePredicate = NSPredicate(format: "identifier BEGINSWITH %@", "delete-failed-message-")
+        let retryPredicate = NSPredicate(format: "identifier BEGINSWITH %@", "retry-failed-message-")
+        let deleteButton = app.descendants(matching: .any).matching(deletePredicate).firstMatch
+        let retryButton = app.descendants(matching: .any).matching(retryPredicate).firstMatch
+
+        XCTAssertTrue(deleteButton.waitForExistence(timeout: 15), "AC-59: Expected delete-failed-message-<uuid> button")
+        XCTAssertTrue(retryButton.waitForExistence(timeout: 10), "AC-59: Expected retry-failed-message-<uuid> button")
+        XCTAssertLessThan(
+            deleteButton.frame.maxX,
+            retryButton.frame.minX,
+            "AC-59: Expected delete button strictly left of retry button: delete=\(deleteButton.frame), retry=\(retryButton.frame)"
+        )
+
+        try postControl(to: config.controlURL, path: "/capture-named-screenshot?name=v5-td8-failed-buttons.png")
+        let failedButtonsAttachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        failedButtonsAttachment.name = "v5-td8-failed-buttons"
+        failedButtonsAttachment.lifetime = .keepAlways
+        add(failedButtonsAttachment)
+
+        deleteButton.tap()
+        XCTAssertTrue(waitForNonExistence(deleteButton, timeout: 8), "AC-59: delete-failed-message button must disappear after tap")
+        XCTAssertTrue(waitForNonExistence(retryButton, timeout: 5), "AC-59: retry-failed-message button must disappear after tap")
+
+        let failedPromptElement = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", failedPromptMarker))
+            .firstMatch
+        let failedErrorElement = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", "Injected E2E send failure"))
+            .firstMatch
+        XCTAssertTrue(waitForNonExistence(failedPromptElement, timeout: 5), "AC-59: Failed user prompt must disappear after deletion")
+        XCTAssertTrue(waitForNonExistence(failedErrorElement, timeout: 5), "AC-59: Failed error row must disappear after deletion")
+
+        // Restore default mode, exit session to session list, reopen same session, verify failed message never resurrects.
+        try postControl(to: config.controlURL, path: "/mode/default")
+
+        let backButton = app.navigationBars.buttons.element(boundBy: 0)
+        XCTAssertTrue(backButton.waitForExistence(timeout: 8), "AC-59: Expected back button to return to session list")
+        backButton.tap()
+
+        let newSessionButton = app.buttons["newSessionButton"]
+        XCTAssertTrue(newSessionButton.waitForExistence(timeout: 12), "AC-59: Expected session list after navigating back")
+
+        let sessionRow = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH %@", "sessionRow_"))
+            .firstMatch
+        XCTAssertTrue(sessionRow.waitForExistence(timeout: 12), "AC-59: Expected session row in session list")
+        sessionRow.tap()
+
+        XCTAssertTrue(composer.waitForExistence(timeout: 15), "AC-59: Expected composer after reopening session")
+        let anyMarkdownRow = app.descendants(matching: .any).matching(identifier: "acp-markdown-row").firstMatch
+        XCTAssertTrue(anyMarkdownRow.waitForExistence(timeout: 15), "AC-59: Expected existing transcript after reopening session")
+        if bottomButton.waitForExistence(timeout: 2), bottomButton.isHittable {
+            bottomButton.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        }
+
+        XCTAssertFalse(deleteButton.exists, "AC-59: Deleted failed message delete button must not resurrect after reopen")
+        XCTAssertFalse(retryButton.exists, "AC-59: Deleted failed message retry button must not resurrect after reopen")
+        XCTAssertFalse(failedPromptElement.exists, "AC-59: Deleted failed user prompt must not resurrect after reopen")
+        XCTAssertFalse(failedErrorElement.exists, "AC-59: Deleted failed error row must not resurrect after reopen")
     }
 
     // SC-AC-062: 3-state activity dots & sorting stability E2E.
@@ -487,6 +773,7 @@ final class AgmenteUITests: XCTestCase {
         )
     }
 
+    @MainActor
     private func waitForCondition(timeout: TimeInterval, condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -584,9 +871,9 @@ final class AgmenteUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["/plan-goal"].exists, "Expected no legacy selectedCommandView banner for /plan-goal")
         XCTAssertFalse(app.staticTexts["/compact"].exists, "Expected no legacy selectedCommandView banner for /compact")
 
-        // STEP-04: Tap toolbar '/' menu -> compact -> verify automatic keyboard refocus without composer.tap() -> type 'Y'
-        revealToolbarElement(commandsButton, in: toolbar)
-        XCTAssertTrue(commandsButton.waitForExistence(timeout: 5) && commandsButton.isHittable, "acp-commands-button not reachable")
+        // STEP-04: Tap toolbar '/' menu directly inside viewport (no horizontal swipe) -> compact -> verify automatic keyboard refocus -> type 'Y'
+        assertDirectlyVisibleInViewport(commandsButton, name: "acp-commands-button-slash-flow", windowFrame: app.windows.firstMatch.frame)
+        XCTAssertTrue(commandsButton.waitForExistence(timeout: 5) && commandsButton.isHittable, "acp-commands-button not directly hittable")
         commandsButton.tap()
 
         let compactMenuItem = app.descendants(matching: .any).matching(identifier: "acp-command-menu-compact").firstMatch
@@ -686,22 +973,174 @@ final class AgmenteUITests: XCTestCase {
         return !element.exists
     }
 
-    private func revealToolbarElement(_ element: XCUIElement, in toolbar: XCUIElement) {
-        if element.exists && !element.frame.isEmpty && element.isHittable {
+    @MainActor
+    private func launchAppWithSystemAlertMonitor(languageOverride: String? = nil) -> XCUIApplication {
+        let app = makeApp(languageOverride: languageOverride)
+        addUIInterruptionMonitor(withDescription: "System Alerts") { alert in
+            let allowButtons = [
+                "Allow Paste", "允许粘贴", "允許貼上", "붙여넣기 허용",
+                "Разрешить вставку", "Permitir pegar", "Autoriser le collage", "Einsetzen erlauben",
+                "Allow", "OK", "Continue", "允许", "允許", "Erlauben", "Weiter",
+                "Autoriser", "Permitir", "허용", "Разрешить"
+            ]
+            for label in allowButtons where alert.buttons[label].exists {
+                alert.buttons[label].tap()
+                return true
+            }
+            if alert.buttons.firstMatch.exists {
+                alert.buttons.firstMatch.tap()
+                return true
+            }
+            return false
+        }
+        app.launch()
+        app.tap()
+        return app
+    }
+
+    @MainActor
+    private func connectAndCreateSession(in app: XCUIApplication, config: ACPE2EConfiguration, serverName: String) {
+        let addServerButton = app.buttons[E2E.emptyStateAddServerButtonId]
+        XCTAssertTrue(
+            addServerButton.waitForExistence(timeout: 20),
+            "Expected clean first-run server list state. Ensure pre-run uninstall happened. UI:\n\(app.debugDescription)"
+        )
+        addServerButton.tap()
+
+        let nameField = app.textFields["ServerNameField"]
+        XCTAssertTrue(nameField.waitForExistence(timeout: 8))
+        replaceText(in: nameField, with: serverName)
+
+        let protocolPicker = app.segmentedControls["ProtocolPicker"]
+        if protocolPicker.waitForExistence(timeout: 4), protocolPicker.buttons["ws"].exists {
+            protocolPicker.buttons["ws"].tap()
+        }
+
+        let hostField = app.textFields["HostField"]
+        XCTAssertTrue(hostField.waitForExistence(timeout: 8))
+        replaceText(in: hostField, with: config.host)
+
+        let tokenField = app.secureTextFields["TokenField"].exists
+            ? app.secureTextFields["TokenField"]
+            : app.textFields["TokenField"]
+        XCTAssertTrue(tokenField.waitForExistence(timeout: 8))
+        replaceText(in: tokenField, with: config.token)
+
+        let cwdField = app.textFields["WorkingDirectoryField"]
+        if !cwdField.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(cwdField.waitForExistence(timeout: 8))
+        replaceText(in: cwdField, with: config.cwd)
+
+        let toolbarSaveButton = app.buttons[E2E.saveToolbarButtonId].exists
+            ? app.buttons[E2E.saveToolbarButtonId]
+            : app.navigationBars.buttons["Save"]
+        if toolbarSaveButton.waitForExistence(timeout: 8) {
+            XCTAssertTrue(waitForEnabled(toolbarSaveButton, timeout: 8))
+            toolbarSaveButton.tap()
+        } else {
+            let inlineSaveButton = app.buttons["SaveServerButton"]
+            XCTAssertTrue(inlineSaveButton.waitForExistence(timeout: 8))
+            XCTAssertTrue(waitForEnabled(inlineSaveButton, timeout: 8))
+            inlineSaveButton.tap()
+        }
+        // Direct save without secondary confirmation modal (SD-1.5)
+        XCTAssertFalse(app.buttons[E2E.summaryConfirmButtonId].waitForExistence(timeout: 2), "serverSummaryConfirmButton must not appear")
+
+        let newSessionButton = app.buttons["newSessionButton"]
+        XCTAssertTrue(newSessionButton.waitForExistence(timeout: 45))
+        XCTAssertTrue(waitForEnabled(newSessionButton, timeout: 45))
+        newSessionButton.tap()
+        confirmNewSessionSheetIfPresented(in: app)
+    }
+
+    private func combinedAccessibilityText(of element: XCUIElement) -> String {
+        let childTexts = element.staticTexts.allElementsBoundByIndex.map(\.label).joined(separator: " ")
+        return "\(element.label) \(childTexts)".trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func assertDirectlyVisibleInViewport(_ element: XCUIElement, name: String, windowFrame: CGRect) {
+        XCTAssertTrue(element.exists, "Expected element '\(name)' to exist directly inside viewport")
+        let frame = element.frame
+        XCTAssertGreaterThan(frame.width, 0, "Expected '\(name)' width > 0, got \(frame)")
+        XCTAssertGreaterThan(frame.height, 0, "Expected '\(name)' height > 0, got \(frame)")
+        XCTAssertGreaterThanOrEqual(
+            frame.minX,
+            0,
+            "Expected '\(name)' minX >= 0 without horizontal scroll, frame=\(frame), window=\(windowFrame)"
+        )
+        XCTAssertLessThanOrEqual(
+            frame.maxX,
+            windowFrame.maxX,
+            "Expected '\(name)' maxX <= window.maxX without horizontal scroll, frame=\(frame), window=\(windowFrame)"
+        )
+    }
+
+    private func assertZeroHorizontalDrift(current: CGRect, baseline: CGRect, name: String, tolerance: CGFloat = 0.5) {
+        XCTAssertLessThanOrEqual(
+            abs(current.minX - baseline.minX),
+            tolerance,
+            "\(name): frame.minX drifted from \(baseline.minX) to \(current.minX)"
+        )
+        XCTAssertLessThanOrEqual(
+            abs(current.width - baseline.width),
+            tolerance,
+            "\(name): frame.width drifted from \(baseline.width) to \(current.width)"
+        )
+    }
+
+    @MainActor
+    private func findVisibleMarkdownRow(in app: XCUIApplication, above toolbar: XCUIElement) -> XCUIElement? {
+        let windowFrame = app.windows.firstMatch.frame
+        let minVisibleY = max(windowFrame.minY + 90, app.navigationBars.firstMatch.exists ? app.navigationBars.firstMatch.frame.maxY : 90)
+        let maxVisibleY = toolbar.frame.minY - 12
+        let rows = app.descendants(matching: .any).matching(identifier: "acp-markdown-row").allElementsBoundByIndex
+        for row in rows {
+            guard row.exists else { continue }
+            let frame = row.frame
+            if frame.width > 20 && frame.height > 20 && frame.maxY > minVisibleY + 16 && frame.minY < maxVisibleY - 16 {
+                return row
+            }
+        }
+        let fallback = app.descendants(matching: .any).matching(identifier: "acp-markdown-row").firstMatch
+        return fallback.exists ? fallback : nil
+    }
+
+    @MainActor
+    private func longPressVisibleCenter(of element: XCUIElement, in app: XCUIApplication, above toolbar: XCUIElement) {
+        let window = app.windows.firstMatch
+        let windowFrame = window.frame
+        let minVisibleY = max(windowFrame.minY + 100, app.navigationBars.firstMatch.exists ? app.navigationBars.firstMatch.frame.maxY + 16 : 100)
+        let maxVisibleY = toolbar.frame.minY - 24
+        let frame = element.frame
+        let clampedMinY = max(frame.minY + 16, minVisibleY)
+        let clampedMaxY = min(frame.maxY - 16, maxVisibleY)
+        let targetX = max(windowFrame.minX + 24, min(frame.midX, windowFrame.maxX - 24))
+        let targetY = clampedMinY <= clampedMaxY ? (clampedMinY + clampedMaxY) / 2.0 : max(minVisibleY, min(frame.midY, maxVisibleY))
+        guard windowFrame.width > 0 && windowFrame.height > 0 else {
+            element.press(forDuration: 1.0)
             return
         }
-        for _ in 0..<3 {
-            toolbar.swipeRight()
-            if element.exists && !element.frame.isEmpty && element.isHittable {
-                return
-            }
+        let normalized = CGVector(
+            dx: (targetX - windowFrame.minX) / windowFrame.width,
+            dy: (targetY - windowFrame.minY) / windowFrame.height
+        )
+        window.coordinate(withNormalizedOffset: normalized).press(forDuration: 1.0)
+    }
+
+    @MainActor
+    private func findMenuItem(in app: XCUIApplication, labels: [String], timeout: TimeInterval) -> XCUIElement? {
+        let predicate = NSPredicate(format: "label IN %@", labels)
+        let buttonMatch = app.buttons.matching(predicate).firstMatch
+        if buttonMatch.waitForExistence(timeout: timeout) {
+            return buttonMatch
         }
-        for _ in 0..<3 {
-            toolbar.swipeLeft()
-            if element.exists && !element.frame.isEmpty && element.isHittable {
-                return
-            }
+        let anyMatch = app.descendants(matching: .any).matching(predicate).firstMatch
+        if anyMatch.waitForExistence(timeout: 1.0) {
+            return anyMatch
         }
+        return nil
     }
 
     private func replaceText(in element: XCUIElement, with value: String) {
@@ -1077,11 +1516,38 @@ final class AgmenteUITests: XCTestCase {
         XCTAssertFalse(app.buttons[removedDevTranscriptId].exists, "SC-AC-056: removed transcript dev button must not exist")
     }
 
-    private func assertSingleRowHeight(_ element: XCUIElement, name: String) {
-        XCTAssertTrue(element.exists, "Expected element '\(name)' to exist")
-        let height = element.frame.height
-        XCTAssertGreaterThan(height, 0, "Expected '\(name)' height > 0, got \(height)")
-        XCTAssertLessThanOrEqual(height, 44, "Expected '\(name)' single-row height <= 44pt, got \(height)")
+    private func readSimulatorPasteboard(controlURL: URL) -> String {
+        let baseStr = controlURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(baseStr)/read-sim-pasteboard") else {
+            return UIPasteboard.general.string ?? ""
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 10
+
+        final class Box: @unchecked Sendable {
+            var data: Data?
+        }
+        let box = Box()
+        let semaphore = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            box.data = data
+            semaphore.signal()
+        }.resume()
+        _ = semaphore.wait(timeout: .now() + 10)
+        if let data = box.data,
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let skipped = obj["skipped"] as? Bool, !skipped,
+           let text = obj["text"] as? String {
+            return text
+        }
+        if let data = box.data,
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           obj["skipped"] == nil,
+           let text = obj["text"] as? String {
+            return text
+        }
+        return UIPasteboard.general.string ?? ""
     }
 
     private func postControl(to baseURL: URL, path: String) throws {

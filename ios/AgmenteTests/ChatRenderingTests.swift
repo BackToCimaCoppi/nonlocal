@@ -644,5 +644,933 @@ struct ChatRenderingTests {
         #expect(zh2.contains("2"))
         #expect(zh2 != en2)
     }
+
+    // MARK: - V5 TD-1: Tail-60 Progressive Windowing & Windowed Prewarm (AC-01 ~ AC-05)
+
+    private func makeLargeEntrySession(
+        totalEntries: Int,
+        lastUserPromptIndex: Int,
+        seedPrefix: String = "s1"
+    ) -> [ChatMessage] {
+        // Produces exactly `totalEntries` ChatEntries:
+        // - 1 user message at `lastUserPromptIndex`
+        // - 1 user message at index 0 (unless lastUserPromptIndex == 0)
+        // - All remaining indices are 1-to-1 assistantMarkdown entries (so 0...239 has >= 220 prewarmable Markdowns).
+        var messages: [ChatMessage] = []
+        messages.reserveCapacity(totalEntries)
+        for i in 0..<totalEntries {
+            if i == lastUserPromptIndex || (i == 0 && lastUserPromptIndex > 0) {
+                messages.append(ChatMessage(
+                    role: .user,
+                    content: "\(seedPrefix) User prompt at index \(i)",
+                    isStreaming: false
+                ))
+            } else {
+                // Heterogeneous multi-line lengths so rows have non-uniform heights for AC-03.
+                let extraLines = String(repeating: "\nDetail line for item \(i) verifying heterogeneous height.", count: (i % 4))
+                let md = "### \(seedPrefix) Block \(i)\nBody paragraph **\(i)** with `code`.\(extraLines)"
+                messages.append(ChatMessage(
+                    role: .assistant,
+                    content: md,
+                    isStreaming: false,
+                    segments: [AssistantSegment(kind: .message, text: md)]
+                ))
+            }
+        }
+        return messages
+    }
+
+    @MainActor
+    private func waitForListRender(
+        _ view: HighPerformanceChatListView,
+        timeout: TimeInterval = 5.0,
+        condition: () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            view.layoutIfNeeded()
+            if condition() {
+                return
+            }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+    }
+
+    @MainActor
+    @Test func testV5_TD1_AC01_TailWindow60AndWindowedPrewarmZeroEviction() async throws {
+        // AC-01: 300 entries, indices 0...239 have >= 220 prewarmable Markdowns (> legacy 192 LRU cap),
+        // last user prompt at index 280. Cold open & re-entry render exactly 60 tail entries (240...299),
+        // prewarm <= 60 entries, and zero tail Markdown entries are evicted after tail height measurement.
+        #expect(ChatMarkdownPackageCache.shared.maxEntries > HighPerformanceChatListView.tailWindowSize)
+
+        let messages = makeLargeEntrySession(totalEntries: 300, lastUserPromptIndex: 280, seedPrefix: "ac01")
+        let allEntries = ChatEntryMapper().entries(from: messages)
+        #expect(allEntries.count == 300)
+        let prefixMarkdownCount = allEntries[0..<240].filter { $0.kind == .assistantMarkdown }.count
+        #expect(prefixMarkdownCount >= 220)
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.makeKeyAndVisible()
+
+        for pass in 0..<2 {
+            // Fresh isolated cache capped at legacy 192 to strictly prove windowed prewarm never evicts tail.
+            let isolatedCache = ChatMarkdownPackageCache(maxEntries: 192)
+            let isolatedHeightCache = ChatHeightCache(maxEntries: 1024)
+            let view = HighPerformanceChatListView(
+                frame: window.bounds,
+                markdownCache: isolatedCache,
+                heightCache: isolatedHeightCache
+            )
+            window.addSubview(view)
+            view.layoutIfNeeded()
+
+            view.render(messages: messages, sessionId: "ac01-session-\(pass)", animated: false, scrollToBottomAnimated: false)
+            try await waitForListRender(view) {
+                view.displayedEntriesForTesting.count == 60
+            }
+
+            let displayed = view.displayedEntriesForTesting
+            #expect(displayed.count == 60)
+            #expect(view.currentWindowStartIndexForTesting == 240)
+            #expect(displayed.first?.id == allEntries[240].id)
+            #expect(displayed.last?.id == allEntries[299].id)
+            #expect(view.lastPrewarmCountForTesting <= 60)
+            #expect(view.lastPrewarmCountForTesting <= isolatedCache.maxEntries)
+
+            // Measure heightFor across all 60 tail entries and confirm every tail Markdown remains cached (zero eviction).
+            let listView = view.scrollViewForTesting
+            for (idx, entry) in displayed.enumerated() {
+                let h = view.listView(listView, heightFor: entry, at: idx)
+                #expect(h > 0)
+            }
+            let tailMarkdownEntries = displayed.filter { $0.kind == .assistantMarkdown }
+            #expect(!tailMarkdownEntries.isEmpty)
+            for mdEntry in tailMarkdownEntries {
+                #expect(
+                    isolatedCache.contains(
+                        entryID: mdEntry.id,
+                        content: mdEntry.text,
+                        theme: view.theme,
+                        preprocessPathLinks: false
+                    ),
+                    "AC-01: Tail Markdown \(mdEntry.id) must remain in cache after tail height measurement"
+                )
+            }
+            view.removeFromSuperview()
+        }
+    }
+
+    @MainActor
+    @Test func testV5_TD1_AC02_LatestPromptFallbackMovesWindowStartTo215() async throws {
+        // AC-02: 300 entries, last user prompt at index 215 -> window start moves to 215, 85 entries (215...299).
+        let messages = makeLargeEntrySession(totalEntries: 300, lastUserPromptIndex: 215, seedPrefix: "ac02")
+        let allEntries = ChatEntryMapper().entries(from: messages)
+        #expect(allEntries.count == 300)
+        #expect(HighPerformanceChatListView.initialWindowStartIndex(for: allEntries) == 215)
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.makeKeyAndVisible()
+        let view = HighPerformanceChatListView(
+            frame: window.bounds,
+            markdownCache: ChatMarkdownPackageCache(maxEntries: 256),
+            heightCache: ChatHeightCache(maxEntries: 1024)
+        )
+        window.addSubview(view)
+        view.layoutIfNeeded()
+
+        view.render(messages: messages, sessionId: "ac02-session", animated: false, scrollToBottomAnimated: false)
+        try await waitForListRender(view) {
+            view.displayedEntriesForTesting.count == 85
+        }
+
+        let displayed = view.displayedEntriesForTesting
+        #expect(view.currentWindowStartIndexForTesting == 215)
+        #expect(displayed.count == 85)
+        #expect(displayed.first?.id == allEntries[215].id)
+        #expect(displayed.first?.kind == .userText)
+        #expect(displayed.last?.id == allEntries[299].id)
+        view.removeFromSuperview()
+    }
+
+    @MainActor
+    @Test func testV5_TD1_AC03_DeferredTopExpansionAtomicMergeAndAnchorCompensation() async throws {
+        // AC-03: Dragging near top (<= 200pt) with shouldDeferEntriesApplication() == true while 2 streaming entries
+        // arrive concurrently -> atomic merge produces 122 entries (60 prepended + 60 existing + 2 streaming),
+        // anchor row relative Y error <= 2pt, and never triggers scrollToBottom.
+        var messages = makeLargeEntrySession(totalEntries: 300, lastUserPromptIndex: 280, seedPrefix: "ac03")
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.makeKeyAndVisible()
+        let view = HighPerformanceChatListView(
+            frame: window.bounds,
+            markdownCache: ChatMarkdownPackageCache(maxEntries: 256),
+            heightCache: ChatHeightCache(maxEntries: 1024)
+        )
+        window.addSubview(view)
+        view.layoutIfNeeded()
+
+        view.render(messages: messages, sessionId: "ac03-session", animated: false, scrollToBottomAnimated: false)
+        try await waitForListRender(view) {
+            view.displayedEntriesForTesting.count == 60 && view.scrollViewForTesting.contentSize.height > 1000
+        }
+
+        let scrollView = view.scrollViewForTesting
+        // Enter active drag near top (<= 200pt)
+        view.scrollViewWillBeginDragging(scrollView)
+        view.simulateUserScrollingForTesting = true
+        #expect(view.shouldDeferEntriesApplication() == true)
+        #expect(view.isAutoScrollingToBottomForTesting == false)
+
+        scrollView.setContentOffset(CGPoint(x: 0, y: 120), animated: false)
+        view.layoutIfNeeded()
+
+        // Record the anchor row currently visible at top before expansion triggers
+        let beforeEntries = view.displayedEntriesForTesting
+        let anchorOldIndex = scrollView.indicesForVisibleRows.first ?? 0
+        let anchorEntryId = beforeEntries[anchorOldIndex].id
+        let oldAnchorRect = view.rectForEntry(at: anchorOldIndex, in: beforeEntries)
+        let oldRelativeY = oldAnchorRect.minY - scrollView.contentOffset.y
+
+        // Trigger top window expansion (distanceFromTop == 120 <= 200)
+        view.scrollViewDidScroll(scrollView)
+
+        // Concurrently append 2 streaming entries while user is still dragging
+        messages.append(ChatMessage(
+            role: .assistant,
+            content: "Stream chunk A",
+            isStreaming: false,
+            segments: [AssistantSegment(kind: .message, text: "Stream chunk A")]
+        ))
+        messages.append(ChatMessage(
+            role: .assistant,
+            content: "Stream chunk B",
+            isStreaming: false,
+            segments: [AssistantSegment(kind: .message, text: "Stream chunk B")]
+        ))
+        view.render(messages: messages, sessionId: "ac03-session", animated: false, scrollToBottomAnimated: false)
+
+        // Wait for background prewarm and render to land in deferred state
+        try await waitForListRender(view) {
+            !view.isExpandingWindowForTesting
+                && view.rawEntriesForTesting.count == 302
+                && view.currentWindowStartIndexForTesting == 180
+                && view.hasPendingWindowCommitForTesting
+        }
+
+        // Still deferred during drag -> displayed entries unchanged at 60
+        #expect(view.displayedEntriesForTesting.count == 60)
+
+        // End drag -> safe commit point atomically merges prepended 60 + existing 60 + 2 streaming = 122
+        view.simulateUserScrollingForTesting = false
+        view.scrollViewDidEndDragging(scrollView, willDecelerate: false)
+        view.layoutIfNeeded()
+
+        let afterEntries = view.displayedEntriesForTesting
+        #expect(afterEntries.count == 122)
+        #expect(afterEntries.last?.text == "Stream chunk B")
+        #expect(view.isAutoScrollingToBottomForTesting == false)
+
+        let anchorNewIndex = try #require(afterEntries.firstIndex(where: { $0.id == anchorEntryId }))
+        #expect(anchorNewIndex == anchorOldIndex + 60)
+        let newAnchorRect = view.rectForEntry(at: anchorNewIndex, in: afterEntries)
+        let newRelativeY = newAnchorRect.minY - scrollView.contentOffset.y
+        let drift = abs(newRelativeY - oldRelativeY)
+        #expect(drift <= 2.0, "AC-03: Anchor row relative Y drift \(drift)pt exceeded 2pt tolerance")
+        #expect(scrollView.contentOffset.y < scrollView.maximumContentOffset.y - 100, "AC-03: Must not jump to bottom")
+        view.removeFromSuperview()
+    }
+
+    @MainActor
+    @Test func testV5_TD1_AC04_SameSessionIncrementalUpdateKeepsExpandedWindowStart() async throws {
+        // AC-04: Window expanded to index 180 -> 3 same-session streaming updates arrive -> start stays 180.
+        var messages = makeLargeEntrySession(totalEntries: 300, lastUserPromptIndex: 280, seedPrefix: "ac04")
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.makeKeyAndVisible()
+        let view = HighPerformanceChatListView(
+            frame: window.bounds,
+            markdownCache: ChatMarkdownPackageCache(maxEntries: 256),
+            heightCache: ChatHeightCache(maxEntries: 1024)
+        )
+        window.addSubview(view)
+        view.layoutIfNeeded()
+
+        view.render(messages: messages, sessionId: "ac04-session", animated: false, scrollToBottomAnimated: false)
+        try await waitForListRender(view) {
+            view.displayedEntriesForTesting.count == 60
+        }
+
+        // Expand once from 240 -> 180
+        let scrollView = view.scrollViewForTesting
+        view.scrollViewWillBeginDragging(scrollView)
+        scrollView.setContentOffset(CGPoint(x: 0, y: 50), animated: false)
+        view.scrollViewDidScroll(scrollView)
+        try await waitForListRender(view) {
+            view.currentWindowStartIndexForTesting == 180 && view.displayedEntriesForTesting.count == 120
+        }
+
+        // Append 3 new streaming entries in same session
+        for step in 1...3 {
+            messages.append(ChatMessage(
+                role: .assistant,
+                content: "Incremental \(step)",
+                isStreaming: false,
+                segments: [AssistantSegment(kind: .message, text: "Incremental \(step)")]
+            ))
+        }
+        view.render(messages: messages, sessionId: "ac04-session", animated: false, scrollToBottomAnimated: false)
+        try await waitForListRender(view) {
+            view.displayedEntriesForTesting.count == 123
+        }
+
+        #expect(view.currentWindowStartIndexForTesting == 180)
+        #expect(view.displayedEntriesForTesting.last?.text == "Incremental 3")
+        view.removeFromSuperview()
+    }
+
+    @MainActor
+    @Test func testV5_TD1_AC05_SessionSwitchResetsWindowToNewSessionTail60() async throws {
+        // AC-05: Old session expanded to 120 -> switch to new 200-entry session -> resets to tail 60 (index 140..199).
+        let oldMessages = makeLargeEntrySession(totalEntries: 300, lastUserPromptIndex: 280, seedPrefix: "old")
+        let newMessages = makeLargeEntrySession(totalEntries: 200, lastUserPromptIndex: 185, seedPrefix: "new")
+        let newAllEntries = ChatEntryMapper().entries(from: newMessages)
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.makeKeyAndVisible()
+        let view = HighPerformanceChatListView(
+            frame: window.bounds,
+            markdownCache: ChatMarkdownPackageCache(maxEntries: 256),
+            heightCache: ChatHeightCache(maxEntries: 1024)
+        )
+        window.addSubview(view)
+        view.layoutIfNeeded()
+
+        view.render(messages: oldMessages, sessionId: "session-old", animated: false, scrollToBottomAnimated: false)
+        try await waitForListRender(view) { view.displayedEntriesForTesting.count == 60 }
+
+        let scrollView = view.scrollViewForTesting
+        view.scrollViewWillBeginDragging(scrollView)
+        scrollView.setContentOffset(CGPoint(x: 0, y: 50), animated: false)
+        view.scrollViewDidScroll(scrollView)
+        try await waitForListRender(view) {
+            view.currentWindowStartIndexForTesting == 180 && view.displayedEntriesForTesting.count == 120
+        }
+
+        // Switch to new session
+        view.render(messages: newMessages, sessionId: "session-new", animated: false, scrollToBottomAnimated: false)
+        try await waitForListRender(view) {
+            view.currentWindowStartIndexForTesting == 140 && view.displayedEntriesForTesting.count == 60
+        }
+
+        #expect(view.displayedEntriesForTesting.first?.id == newAllEntries[140].id)
+        #expect(view.displayedEntriesForTesting.last?.id == newAllEntries[199].id)
+        view.removeFromSuperview()
+    }
+
+    // MARK: - V5 UX-1: Last User Prompt Scroll Target & Four-Condition Visibility (AC-06 ~ AC-11)
+
+    @Test func testV5_UX1_AC06_LongUserTextAlignsMaxYMinus52() {
+        // AC-06: .userText height 140pt (> 52pt), minY=600, maxY=740 -> clamp(740 - 52, 0, 2040) = 688pt.
+        let target = HighPerformanceChatListView.targetOffsetY(
+            for: .userText,
+            rowRect: CGRect(x: 0, y: 600, width: 393, height: 140),
+            minimumOffsetY: 0,
+            maximumOffsetY: 2040
+        )
+        #expect(target == 688)
+    }
+
+    @Test func testV5_UX1_AC07_ShortUserTextAlignsMinYMinus8() {
+        // AC-07: .userText height 40pt (<= 52pt), minY=600, maxY=640 -> clamp(600 - 8, 0, 2040) = 592pt.
+        let target = HighPerformanceChatListView.targetOffsetY(
+            for: .userText,
+            rowRect: CGRect(x: 0, y: 600, width: 393, height: 40),
+            minimumOffsetY: 0,
+            maximumOffsetY: 2040
+        )
+        #expect(target == 592)
+    }
+
+    @MainActor
+    @Test func testV5_UX1_AC08_UserImagesAndImagePlaceholderAlignMinYMinus8AndShowButton() {
+        // AC-08 Scenario A: .userImages (height 92pt > 52pt) must align minY - 8 = 592pt (never maxY - 52).
+        let imageTarget = HighPerformanceChatListView.targetOffsetY(
+            for: .userImages,
+            rowRect: CGRect(x: 0, y: 600, width: 393, height: 92),
+            minimumOffsetY: 0,
+            maximumOffsetY: 2040
+        )
+        #expect(imageTarget == 592)
+
+        // AC-08 Scenario B: Image-only placeholder user message (hasImagePlaceholder == true) recognized as user prompt,
+        // single-line height < 52pt (< 80pt), aligns minY - 8 = 592pt, and shows button when > 24pt away.
+        let placeholderMsg = ChatMessage(role: .user, content: "", isStreaming: false, hasImagePlaceholder: true)
+        let aiMsg = ChatMessage(role: .assistant, content: "Long reply", isStreaming: false)
+        let entries = ChatEntryMapper().entries(from: [placeholderMsg, aiMsg])
+        let targetIdx = HighPerformanceChatListView.lastUserPromptTargetIndex(in: entries)
+        #expect(targetIdx == 0)
+        #expect(entries[0].kind == .userText)
+        #expect(entries[0].isImagePlaceholder == true)
+
+        let placeholderRowHeight = UserTextRowView.measuredRowHeight(
+            for: entries[0].text,
+            rowWidth: 365,
+            showsRetryButton: false,
+            isImagePlaceholder: true
+        ) + HighPerformanceChatListView.rowInsets.bottom
+        #expect(placeholderRowHeight < 52)
+        #expect(placeholderRowHeight < 80)
+
+        let placeholderTarget = HighPerformanceChatListView.targetOffsetY(
+            for: entries[0].kind,
+            rowRect: CGRect(x: 0, y: 600, width: 393, height: placeholderRowHeight),
+            minimumOffsetY: 0,
+            maximumOffsetY: 2040
+        )
+        #expect(placeholderTarget == 592)
+
+        let visible = HighPerformanceChatListView.shouldShowScrollToLastPromptButton(
+            hasUserPrompt: targetIdx != nil,
+            contentOffsetY: 1400,
+            clampedTargetY: placeholderTarget,
+            minimumOffsetY: 0,
+            maximumOffsetY: 2040,
+            isSlashOverlayEmpty: true
+        )
+        #expect(visible == true)
+    }
+
+    @Test func testV5_UX1_AC09_NoAssistantReplyClampsTargetToMaximumOffset() {
+        // AC-09: Target exceeds maximumContentOffset.y -> strictly clamped to maxOffsetY.
+        let target = HighPerformanceChatListView.targetOffsetY(
+            for: .userText,
+            rowRect: CGRect(x: 0, y: 900, width: 393, height: 140),
+            minimumOffsetY: 0,
+            maximumOffsetY: 600
+        )
+        #expect(target == 600)
+    }
+
+    @MainActor
+    @Test func testV5_UX1_AC10_ScrollToLastPromptStopsAutoScrollAndResistsStreamingAppends() async throws {
+        // AC-10: During active streaming (isAutoScrollingToBottom == true), calling scrollToLastUserPrompt()
+        // immediately sets isAutoScrollingToBottom = false, and 5 subsequent streaming appends do NOT pull to bottom.
+        var messages: [ChatMessage] = []
+        for i in 0..<8 {
+            messages.append(ChatMessage(role: .user, content: "Earlier prompt \(i)", isStreaming: false))
+            messages.append(ChatMessage(role: .assistant, content: String(repeating: "Earlier answer \(i).\n", count: 8), isStreaming: false))
+        }
+        messages.append(ChatMessage(role: .user, content: "Latest prompt line 1\nLatest prompt line 2\nLatest prompt line 3\nLatest prompt line 4", isStreaming: false))
+        var streamingText = String(repeating: "Streaming response paragraph.\n\n", count: 40)
+        messages.append(ChatMessage(
+            role: .assistant,
+            content: streamingText,
+            isStreaming: true,
+            segments: [AssistantSegment(kind: .message, text: streamingText)]
+        ))
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 700))
+        window.makeKeyAndVisible()
+        let view = HighPerformanceChatListView(
+            frame: window.bounds,
+            markdownCache: ChatMarkdownPackageCache(maxEntries: 256),
+            heightCache: ChatHeightCache(maxEntries: 1024)
+        )
+        window.addSubview(view)
+        view.layoutIfNeeded()
+
+        view.render(messages: messages, sessionId: "ac10-session", animated: false, scrollToBottomAnimated: false)
+        try await waitForListRender(view) {
+            view.displayedEntriesForTesting.count >= 18 && view.scrollViewForTesting.maximumContentOffset.y > 500
+        }
+
+        #expect(view.isAutoScrollingToBottomForTesting == true)
+        view.scrollToLastUserPrompt(animated: false)
+        #expect(view.isAutoScrollingToBottomForTesting == false)
+        let jumpedOffsetY = view.scrollViewForTesting.contentOffset.y
+
+        // Append 5 streaming chunks and verify viewport is NOT pulled back to bottom
+        for chunk in 1...5 {
+            streamingText += "\nAppended live streaming chunk #\(chunk) with extra height.\n\n"
+            messages[messages.count - 1].content = streamingText
+            messages[messages.count - 1].segments = [AssistantSegment(kind: .message, text: streamingText)]
+            view.render(messages: messages, sessionId: "ac10-session", animated: false, scrollToBottomAnimated: true)
+            try await waitForListRender(view) {
+                view.displayedEntriesForTesting.contains(where: { $0.text.contains("chunk #\(chunk)") })
+            }
+        }
+
+        #expect(view.isAutoScrollingToBottomForTesting == false)
+        #expect(abs(view.scrollViewForTesting.contentOffset.y - jumpedOffsetY) <= 2.0)
+        #expect(view.scrollViewForTesting.contentOffset.y < view.scrollViewForTesting.maximumContentOffset.y - 100)
+        view.removeFromSuperview()
+    }
+
+    @Test func testV5_UX1_AC11_FourConditionVisibilitySingleFaultIsolation() {
+        // AC-11: Five single-fault contrast groups with exact boundary checks (minY + 8, 24pt).
+        // Group 1: All 4 conditions satisfied -> true
+        #expect(HighPerformanceChatListView.shouldShowScrollToLastPromptButton(
+            hasUserPrompt: true,
+            contentOffsetY: 125,
+            clampedTargetY: 100,
+            minimumOffsetY: 0,
+            maximumOffsetY: 200,
+            isSlashOverlayEmpty: true
+        ) == true)
+
+        // Group 2: Only condition 1 fails (no user prompt) -> false
+        #expect(HighPerformanceChatListView.shouldShowScrollToLastPromptButton(
+            hasUserPrompt: false,
+            contentOffsetY: 125,
+            clampedTargetY: 100,
+            minimumOffsetY: 0,
+            maximumOffsetY: 200,
+            isSlashOverlayEmpty: true
+        ) == false)
+
+        // Group 3: Only condition 2 fails (maxY == minY + 8 boundary) -> false
+        #expect(HighPerformanceChatListView.shouldShowScrollToLastPromptButton(
+            hasUserPrompt: true,
+            contentOffsetY: 125,
+            clampedTargetY: 100,
+            minimumOffsetY: 0,
+            maximumOffsetY: 8,
+            isSlashOverlayEmpty: true
+        ) == false)
+
+        // Group 4: Only condition 3 fails (abs(offset - target) == 24pt boundary) -> false
+        #expect(HighPerformanceChatListView.shouldShowScrollToLastPromptButton(
+            hasUserPrompt: true,
+            contentOffsetY: 124,
+            clampedTargetY: 100,
+            minimumOffsetY: 0,
+            maximumOffsetY: 200,
+            isSlashOverlayEmpty: true
+        ) == false)
+
+        // Group 5: Only condition 4 fails (slash overlay visible) -> false
+        #expect(HighPerformanceChatListView.shouldShowScrollToLastPromptButton(
+            hasUserPrompt: true,
+            contentOffsetY: 125,
+            clampedTargetY: 100,
+            minimumOffsetY: 0,
+            maximumOffsetY: 200,
+            isSlashOverlayEmpty: false
+        ) == false)
+    }
+
+    // MARK: - V5 UX-2: Composer Usage Formatting, Mode Styles & Accessibility Labels (AC-12 ~ AC-14)
+
+    @Test func testV5_UX2_AC12_UsageCompactTextAndFullAccessibilityLabel() {
+        // AC-12: Real ACPUsageInfo with fraction & cost -> compact text "42%" (no $/cost/tok), label retains tokens & $0.0012.
+        let usage = ACPUsageInfo(
+            used: 42_000,
+            size: 100_000,
+            cost: ACPUsageCost(amount: 0.0012, currency: "USD")
+        )
+        #expect(usage.fraction == 0.42)
+
+        let compact = ComposerFormatting.compactUsageText(usage)
+        #expect(compact == "42%")
+        #expect(!compact.contains("$"))
+        #expect(!compact.lowercased().contains("cost"))
+        #expect(!compact.lowercased().contains("tok"))
+
+        let fullLabel = ComposerFormatting.usageAccessibilityLabel(usage)
+        #expect(fullLabel.contains("42%"))
+        #expect(fullLabel.contains("42000"))
+        #expect(fullLabel.contains("100000"))
+        #expect(fullLabel.contains("$0.0012"))
+    }
+
+    @Test func testV5_UX2_AC13_UsageZeroSizeAndNilFallbacks() {
+        // AC-13: Three boundary states for real ACPUsageInfo?.
+        let largeNoSize = ACPUsageInfo(used: 12_000, size: 0, cost: nil)
+        #expect(largeNoSize.fraction == nil)
+        #expect(ComposerFormatting.compactUsageText(largeNoSize) == "12k")
+
+        let smallNoSize = ACPUsageInfo(used: 850, size: 0, cost: nil)
+        #expect(smallNoSize.fraction == nil)
+        #expect(ComposerFormatting.compactUsageText(smallNoSize) == "850")
+
+        let zeroUsage = ACPUsageInfo(used: 0, size: 0, cost: nil)
+        #expect(ComposerFormatting.compactUsageText(zeroUsage) == "—")
+        #expect(ComposerFormatting.compactUsageText(nil) == "—")
+    }
+
+    @Test func testV5_UX2_AC14_ModeStylesConfigIconsAndAccessibilityLabels() {
+        // AC-14: Full mode enum styles, config/cwd icons, and VoiceOver labels containing live values.
+        let expectedModes: [(String, ComposerModeTone, String)] = [
+            ("auto", .red, "bolt.fill"),
+            ("yolo", .red, "bolt.fill"),
+            ("accept-edits", .orange, "chevron.left.forwardslash.chevron.right"),
+            ("auto-edit", .orange, "chevron.left.forwardslash.chevron.right"),
+            ("code", .orange, "chevron.left.forwardslash.chevron.right"),
+            ("plan", .purple, "list.bullet.clipboard"),
+            ("architect", .purple, "list.bullet.clipboard"),
+            ("default", .blue, "shield.lefthalf.filled"),
+            ("ask", .blue, "bubble.left.and.bubble.right"),
+            ("chat", .blue, "bubble.left.and.bubble.right"),
+            ("debug", .green, "ladybug"),
+        ]
+        for (modeId, expectedTone, expectedIcon) in expectedModes {
+            let style = ComposerFormatting.modeStyle(for: modeId)
+            #expect(style.tone == expectedTone, "AC-14: tone mismatch for mode '\(modeId)'")
+            #expect(style.iconName == expectedIcon, "AC-14: icon mismatch for mode '\(modeId)'")
+        }
+
+        #expect(ComposerFormatting.iconForConfigOption("model") == "cpu")
+        #expect(ComposerFormatting.iconForConfigOption("thought_level") == "brain")
+        #expect(ComposerFormatting.iconForConfigOption("custom_flag") == "slider.horizontal.3")
+        #expect(ComposerFormatting.workingDirectoryIconName == "terminal")
+
+        let modelOption = ACPSessionConfigOption(
+            id: "model",
+            name: "Model",
+            description: nil,
+            category: nil,
+            kind: .select(options: [ACPSessionConfigOptionChoice(id: "g4", name: "Gemini 4 Hydrogen (XHigh)", description: nil)]),
+            currentValue: .string("g4")
+        )
+        let thoughtOption = ACPSessionConfigOption(
+            id: "thought_level",
+            name: "Thinking",
+            description: nil,
+            category: nil,
+            kind: .select(options: [ACPSessionConfigOptionChoice(id: "xhigh", name: "XHigh", description: nil)]),
+            currentValue: .string("xhigh")
+        )
+
+        #expect(ComposerFormatting.modeAccessibilityLabel(modeName: "Accept Edits").contains("Accept Edits"))
+        #expect(ComposerFormatting.configAccessibilityLabel(option: modelOption).contains("Gemini 4 Hydrogen (XHigh)"))
+        #expect(ComposerFormatting.configAccessibilityLabel(option: thoughtOption).contains("XHigh"))
+    }
+
+    // MARK: - V5 UX-3: Context Menu Whole-Reply Copy & Reuse Isolation (AC-15 ~ AC-17)
+
+    @MainActor
+    @Test func testV5_UX3_AC15_WholeReplyRawMarkdownAcrossMermaidAndToolCallSplits() async throws {
+        // AC-15 Scenario A: Single .message containing Mermaid fence split into 3 entries.
+        let fullMermaidMarkdown = """
+        Intro paragraph before diagram.
+
+        ```mermaid
+        graph TD
+        A-->B
+        ```
+
+        Closing paragraph after diagram.
+        """
+        let mermaidMsg = ChatMessage(
+            role: .assistant,
+            content: fullMermaidMarkdown,
+            isStreaming: false,
+            segments: [AssistantSegment(kind: .message, text: fullMermaidMarkdown)]
+        )
+        let mermaidEntries = ChatEntryMapper().entries(from: [mermaidMsg])
+        #expect(mermaidEntries.map(\.kind) == [.assistantMarkdown, .assistantMermaid, .assistantMarkdown])
+        #expect(HighPerformanceChatListView.fullAssistantMarkdown(for: mermaidMsg) == fullMermaidMarkdown)
+
+        // AC-15 Scenario B: Two .message segments separated by .toolCall and .thought.
+        let toolMsg = ChatMessage(
+            role: .assistant,
+            content: "",
+            isStreaming: false,
+            segments: [
+                AssistantSegment(kind: .thought, text: "Hidden internal thought"),
+                AssistantSegment(kind: .message, text: "First reply part."),
+                AssistantSegment(
+                    kind: .toolCall,
+                    text: "Read File.swift",
+                    toolCall: ToolCallDisplay(toolCallId: "tc-1", title: "Read File.swift", kind: "read", status: "completed")
+                ),
+                AssistantSegment(kind: .message, text: "Second reply part."),
+            ]
+        )
+        let toolEntries = ChatEntryMapper().entries(from: [toolMsg])
+        let toolMarkdownEntries = toolEntries.filter { $0.kind == .assistantMarkdown }
+        #expect(toolMarkdownEntries.count == 2)
+        let expectedMerged = "First reply part.\n\nSecond reply part."
+        #expect(HighPerformanceChatListView.fullAssistantMarkdown(for: toolMsg) == expectedMerged)
+
+        // Verify live HighPerformanceChatListView configures both split cards with full raw Markdown
+        let view = HighPerformanceChatListView(frame: CGRect(x: 0, y: 0, width: 393, height: 800))
+        var copiedTexts: [String] = []
+        var selectedTexts: [String] = []
+        var mermaidFullscreenSources: [String] = []
+        view.actionHandlers = ChatEntryActionHandlers(
+            onOpenMermaidFullscreen: { mermaidFullscreenSources.append($0) },
+            onCopyFullText: { copiedTexts.append($0) },
+            onSelectText: { selectedTexts.append($0) }
+        )
+        view.render(messages: [mermaidMsg, toolMsg], sessionId: "ac15-session", animated: false, scrollToBottomAnimated: false)
+        try await waitForListRender(view) {
+            view.displayedEntriesForTesting.count == mermaidEntries.count + toolEntries.count
+        }
+
+        let listView = view.scrollViewForTesting
+        // Configure front & back MarkdownRowViews of Scenario A (Mermaid split)
+        for idx in [0, 2] {
+            let row = MarkdownRowView(style: .assistant)
+            view.listView(listView, configureRowView: row, for: mermaidEntries[idx], at: idx)
+            let menu = try #require(row.contextMenuForTesting())
+            let actions = menu.children.compactMap { $0 as? UIAction }
+            #expect(actions.count == 2)
+            actions[0].performWithSender(nil, target: nil)
+            actions[1].performWithSender(nil, target: nil)
+        }
+        #expect(copiedTexts == [fullMermaidMarkdown, fullMermaidMarkdown])
+        #expect(selectedTexts == [fullMermaidMarkdown, fullMermaidMarkdown])
+
+        // Verify MermaidRowView keeps independent fullscreen callback pointing to Mermaid block
+        let mermaidRow = MermaidRowView()
+        view.listView(listView, configureRowView: mermaidRow, for: mermaidEntries[1], at: 1)
+        mermaidRow.currentFullscreenHandlerForTesting?("graph TD\nA-->B")
+        #expect(mermaidFullscreenSources == ["graph TD\nA-->B"])
+
+        // Configure both split MarkdownRowViews of Scenario B (toolCall split)
+        copiedTexts.removeAll()
+        for entry in toolMarkdownEntries {
+            let row = MarkdownRowView(style: .assistant)
+            view.listView(listView, configureRowView: row, for: entry, at: 0)
+            let menu = try #require(row.contextMenuForTesting())
+            let actions = menu.children.compactMap { $0 as? UIAction }
+            actions[0].performWithSender(nil, target: nil)
+        }
+        #expect(copiedTexts == [expectedMerged, expectedMerged])
+        #expect(!copiedTexts[0].contains("Hidden internal thought"))
+        #expect(!copiedTexts[0].contains("Read File.swift"))
+    }
+
+    @MainActor
+    @Test func testV5_UX3_AC16_ContextMenusAcrossAllFiveRowViewsAndGestureSafety() throws {
+        // AC-16: Verify UIContextMenuInteraction & UIMenu actions across normal/failed UserText, failed UserImages, Markdown, System.
+        var copied: [String] = []
+        var selected: [String] = []
+        var deleted: [UUID] = []
+
+        // 1. Normal UserTextRowView
+        let normalUserId = UUID()
+        let normalUserRow = UserTextRowView()
+        normalUserRow.configure(
+            text: "Hello user",
+            messageId: normalUserId,
+            showsRetryButton: false,
+            onRetry: nil,
+            onDeleteFailedMessage: { deleted.append($0) },
+            onCopyFullText: { copied.append($0) },
+            onSelectText: { selected.append($0) }
+        )
+        #expect(normalUserRow.isTextLabelSelectableForTesting == false)
+        #expect(normalUserRow.hasContextMenuInteractionForTesting == true)
+        let normalUserActions = try #require(normalUserRow.contextMenuForTesting()?.children.compactMap { $0 as? UIAction })
+        #expect(normalUserActions.count == 2)
+        normalUserActions[0].performWithSender(nil, target: nil)
+        normalUserActions[1].performWithSender(nil, target: nil)
+        #expect(copied == ["Hello user"])
+        #expect(selected == ["Hello user"])
+
+        // 2. Failed UserTextRowView appends destructive Delete Failed Message
+        let failedUserId = UUID()
+        let failedUserRow = UserTextRowView()
+        failedUserRow.configure(
+            text: "Failed prompt",
+            messageId: failedUserId,
+            showsRetryButton: true,
+            onRetry: nil,
+            onDeleteFailedMessage: { deleted.append($0) },
+            onCopyFullText: { copied.append($0) },
+            onSelectText: { selected.append($0) }
+        )
+        #expect(failedUserRow.isTextLabelSelectableForTesting == false)
+        let failedUserActions = try #require(failedUserRow.contextMenuForTesting()?.children.compactMap { $0 as? UIAction })
+        #expect(failedUserActions.count == 3)
+        #expect(failedUserActions[2].attributes.contains(.destructive))
+        failedUserActions[2].performWithSender(nil, target: nil)
+        #expect(deleted == [failedUserId])
+
+        // 3. Failed UserImagesRowView mounts menu with ONLY destructive Delete Failed Message; non-failed returns nil
+        let failedImageId = UUID()
+        let imagesRow = UserImagesRowView()
+        imagesRow.configure(images: [], messageId: failedImageId, showsRetryButton: false, onRetry: nil, onDeleteFailedMessage: { deleted.append($0) })
+        #expect(imagesRow.hasContextMenuInteractionForTesting == true)
+        #expect(imagesRow.contextMenuForTesting() == nil)
+
+        imagesRow.configure(images: [], messageId: failedImageId, showsRetryButton: true, onRetry: nil, onDeleteFailedMessage: { deleted.append($0) })
+        let failedImageActions = try #require(imagesRow.contextMenuForTesting()?.children.compactMap { $0 as? UIAction })
+        #expect(failedImageActions.count == 1)
+        #expect(failedImageActions[0].attributes.contains(.destructive))
+        failedImageActions[0].performWithSender(nil, target: nil)
+        #expect(deleted == [failedUserId, failedImageId])
+
+        // 4. MarkdownRowView
+        let mdRow = MarkdownRowView(style: .assistant)
+        let pkg = ChatMarkdownPackageCache.shared.package(for: "ac16-md", content: "AI **text**", theme: .default)
+        mdRow.setMarkdown(
+            pkg,
+            renderToken: "ac16-md#1",
+            accessibleText: "AI **text**",
+            copyableText: "AI **text**",
+            onCopyFullText: { copied.append($0) },
+            onSelectText: { selected.append($0) }
+        )
+        #expect(mdRow.hasContextMenuInteractionForTesting == true)
+        let mdActions = try #require(mdRow.contextMenuForTesting()?.children.compactMap { $0 as? UIAction })
+        #expect(mdActions.count == 2)
+        mdActions[0].performWithSender(nil, target: nil)
+        mdActions[1].performWithSender(nil, target: nil)
+        #expect(copied.last == "AI **text**")
+        #expect(selected.last == "AI **text**")
+
+        // 5. SystemRowView
+        let sysRow = SystemRowView(isError: true)
+        sysRow.configure(
+            text: "System warning",
+            onCopyFullText: { copied.append($0) },
+            onSelectText: { selected.append($0) }
+        )
+        #expect(sysRow.hasContextMenuInteractionForTesting == true)
+        let sysActions = try #require(sysRow.contextMenuForTesting()?.children.compactMap { $0 as? UIAction })
+        #expect(sysActions.count == 2)
+        sysActions[0].performWithSender(nil, target: nil)
+        sysActions[1].performWithSender(nil, target: nil)
+        #expect(copied.last == "System warning")
+        #expect(selected.last == "System warning")
+    }
+
+    @MainActor
+    @Test func testV5_UX3_AC17_MarkdownRowViewReuseIsolationPreservesIdLinkAndCopyText() throws {
+        // AC-17: Bind M1 (L1, T1) -> prepareForReuse() -> bind M2 (L2, T2).
+        let row = MarkdownRowView(style: .assistant)
+        var m1Links: [String] = []
+        var m2Links: [String] = []
+        var m1Copies: [String] = []
+        var m2Copies: [String] = []
+
+        let pkg1 = ChatMarkdownPackageCache.shared.package(for: "ac17-m1", content: "See [L1](https://example.com/1)", theme: .default)
+        row.setMarkdown(
+            pkg1,
+            renderToken: "ac17-m1#1",
+            accessibleText: "T1",
+            copyableText: "T1",
+            onOpenLink: { m1Links.append($0) },
+            onCopyFullText: { m1Copies.append($0) }
+        )
+        #expect(row.accessibilityIdentifier == "acp-markdown-row")
+
+        // Reuse reset must clear linkHandler & context menu
+        row.prepareForReuse()
+        #expect(row.markdownViewForTesting.linkHandler == nil)
+        #expect(row.contextMenuForTesting() == nil)
+
+        // Rebind to M2
+        let pkg2 = ChatMarkdownPackageCache.shared.package(for: "ac17-m2", content: "See [L2](https://example.com/2)", theme: .default)
+        row.setMarkdown(
+            pkg2,
+            renderToken: "ac17-m2#2",
+            accessibleText: "T2",
+            copyableText: "T2",
+            onOpenLink: { m2Links.append($0) },
+            onCopyFullText: { m2Copies.append($0) }
+        )
+
+        #expect(row.accessibilityIdentifier == "acp-markdown-row")
+        let url2 = try #require(URL(string: "https://example.com/2"))
+        row.markdownViewForTesting.linkHandler?(.url(url2), NSRange(location: 0, length: 2), CGPoint.zero)
+        #expect(m1Links.isEmpty)
+        #expect(m2Links == ["https://example.com/2"])
+
+        let actions = try #require(row.contextMenuForTesting()?.children.compactMap { $0 as? UIAction })
+        actions[0].performWithSender(nil, target: nil)
+        #expect(m1Copies.isEmpty)
+        #expect(m2Copies == ["T2"])
+    }
+
+    // MARK: - V5 TD-8: Narrow 375pt Failed Dual Buttons & Single-Line Image Placeholder (AC-29 / AC-30)
+
+    @MainActor
+    @Test func testV5_TD8_AC29_Narrow375ptDualButtonsNoOverflowAndHeightConsistency() {
+        // AC-29: At 375pt width, failed UserTextRowView (long multi-line) and failed UserImagesRowView (5 images)
+        // place 28x28 gray X + 6pt + 28x28 orange retry, 8pt from content, with delete.minX >= 0 & heightFor parity.
+        let listViewWidth: CGFloat = 375
+        let chatList = HighPerformanceChatListView(frame: CGRect(x: 0, y: 0, width: listViewWidth, height: 812))
+        chatList.layoutIfNeeded()
+
+        // 1. Failed UserTextRowView with long wrapped text
+        let textMsgId = UUID()
+        let longText = "Long failed message on a 375pt narrow screen that must wrap across multiple lines without overlapping the dual delete and retry buttons on the left."
+        let textEntry = ChatEntry.userText(messageId: textMsgId, text: longText, showsRetryButton: true)
+        let measuredTextTotalHeight = chatList.listView(chatList.scrollViewForTesting, heightFor: textEntry, at: 0)
+
+        let textRow = UserTextRowView(frame: CGRect(x: 0, y: 0, width: listViewWidth, height: measuredTextTotalHeight))
+        textRow.configure(text: longText, messageId: textMsgId, showsRetryButton: true, onRetry: nil, onDeleteFailedMessage: nil)
+        textRow.layoutIfNeeded()
+
+        let textDelete = textRow.deleteButtonForTesting
+        let textRetry = textRow.retryButtonForTesting
+        let bubbleFrame = textRow.bubbleFrameForTesting
+
+        #expect(textDelete.accessibilityIdentifier == "delete-failed-message-\(textMsgId.uuidString)")
+        #expect(textRetry.accessibilityIdentifier == "retry-failed-message-\(textMsgId.uuidString)")
+        #expect(textDelete.frame.size == CGSize(width: 28, height: 28))
+        #expect(textRetry.frame.size == CGSize(width: 28, height: 28))
+        #expect(abs((textRetry.frame.minX - textDelete.frame.maxX) - 6) <= 0.5)
+        #expect(textDelete.frame.minX >= 0)
+        #expect(textRetry.frame.maxX <= bubbleFrame.minX - 8 + 0.5)
+        #expect(abs((bubbleFrame.height + HighPerformanceChatListView.rowInsets.bottom) - measuredTextTotalHeight) <= 1.0)
+
+        // 2. Failed UserImagesRowView with 5 images (forces thumbnail compression at 375pt)
+        UIGraphicsBeginImageContextWithOptions(CGSize(width: 10, height: 10), true, 1.0)
+        UIColor.systemTeal.setFill()
+        UIRectFill(CGRect(x: 0, y: 0, width: 10, height: 10))
+        let img = UIGraphicsGetImageFromCurrentImageContext() ?? UIImage()
+        UIGraphicsEndImageContext()
+        let fiveImages = (0..<5).map { _ in
+            ChatImageData(from: ImageAttachment(id: UUID(), image: img, mimeType: "image/jpeg", base64Data: "AAAA", originalSize: 16))
+        }
+        let imgMsgId = UUID()
+        let imgEntry = ChatEntry.userImages(messageId: imgMsgId, images: fiveImages, showsRetryButton: true)
+        let measuredImgTotalHeight = chatList.listView(chatList.scrollViewForTesting, heightFor: imgEntry, at: 0)
+        #expect(UserImagesRowView.failedControlsReservedLeading == 70)
+        #expect(measuredImgTotalHeight == 80 + HighPerformanceChatListView.rowInsets.bottom)
+
+        let imagesRow = UserImagesRowView(frame: CGRect(x: 0, y: 0, width: listViewWidth, height: measuredImgTotalHeight))
+        imagesRow.configure(images: fiveImages, messageId: imgMsgId, showsRetryButton: true, onRetry: nil, onDeleteFailedMessage: nil)
+        imagesRow.layoutIfNeeded()
+
+        let imgDelete = imagesRow.deleteButtonForTesting
+        let imgRetry = imagesRow.retryButtonForTesting
+        let groupFrame = imagesRow.imagesGroupFrameForTesting
+
+        #expect(imgDelete.accessibilityIdentifier == "delete-failed-message-\(imgMsgId.uuidString)")
+        #expect(imgRetry.accessibilityIdentifier == "retry-failed-message-\(imgMsgId.uuidString)")
+        #expect(imgDelete.frame.size == CGSize(width: 28, height: 28))
+        #expect(imgRetry.frame.size == CGSize(width: 28, height: 28))
+        #expect(abs((imgRetry.frame.minX - imgDelete.frame.maxX) - 6) <= 0.5)
+        #expect(imgDelete.frame.minX >= 0)
+        #expect(imgRetry.frame.maxX <= groupFrame.minX - 8 + 0.5)
+        #expect(groupFrame.height <= 80)
+    }
+
+    @MainActor
+    @Test func testV5_TD8_AC30_ImagePlaceholderSingleLineBubbleUnder80pt() {
+        // AC-30 rendering check: Image-only placeholder renders photo icon + localized "[Image]" at < 80pt height.
+        let msg = ChatMessage(role: .user, content: "", isStreaming: false, hasImagePlaceholder: true)
+        let entries = ChatEntryMapper().entries(from: [msg])
+        #expect(entries.count == 1)
+        let entry = entries[0]
+        #expect(entry.kind == .userText)
+        #expect(entry.isImagePlaceholder == true)
+        #expect(entry.text == AppLocalization.localized("[Image]"))
+
+        let chatList = HighPerformanceChatListView(frame: CGRect(x: 0, y: 0, width: 375, height: 812))
+        chatList.layoutIfNeeded()
+        let measuredHeight = chatList.listView(chatList.scrollViewForTesting, heightFor: entry, at: 0)
+        #expect(measuredHeight > 0 && measuredHeight < 80)
+
+        let row = UserTextRowView(frame: CGRect(x: 0, y: 0, width: 375, height: measuredHeight))
+        row.configure(text: entry.text, messageId: entry.messageId, showsRetryButton: false, isImagePlaceholder: true, onRetry: nil)
+        row.layoutIfNeeded()
+        #expect(row.isPlaceholderIconVisibleForTesting == true)
+        #expect(row.bubbleFrameForTesting.height < 80)
+    }
 #endif
 }

@@ -8,6 +8,7 @@ enum SessionSheetDestination: Identifiable, Equatable {
     case directoryBrowser(path: String, projectPath: String?)
     case remotePath(id: UUID, initialPath: String, prefersDirectory: Bool, lineAnchorHint: String?, projectPath: String?)
     case mermaidFullscreen(source: String)
+    case textSelection(text: String)
 
     var id: String {
         switch self {
@@ -19,6 +20,8 @@ enum SessionSheetDestination: Identifiable, Equatable {
             return "remotePath:\(id.uuidString)"
         case .mermaidFullscreen(let source):
             return "mermaidFullscreen:\(source.hashValue)"
+        case .textSelection(let text):
+            return "textSelection:\(text.hashValue)"
         }
     }
 }

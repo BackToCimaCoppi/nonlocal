@@ -54,6 +54,14 @@ enum MarkdownStyle {
 
 final class HighPerformanceChatListView: UIView {
     static let rowInsets = UIEdgeInsets(top: 0, left: 14, bottom: 12, right: 14)
+    static let tailWindowSize: Int = 60
+    static let prependBatchSize: Int = 60
+    static let topExpansionThreshold: CGFloat = 200
+    static let promptShortTopPadding: CGFloat = 8
+    static let promptLongTailVisibleHeight: CGFloat = 52
+    static let scrollToLastPromptScrollableThreshold: CGFloat = 8
+    static let scrollToLastPromptDistanceTolerance: CGFloat = 24
+
     private static let thoughtExpandedHashSalt = 0x5F3759DF
     private let updateQueue = DispatchQueue(label: "agmente.chat.render.queue", qos: .userInteractive)
 
@@ -61,8 +69,8 @@ final class HighPerformanceChatListView: UIView {
     private lazy var dataSource: ListViewDiffableDataSource<ChatEntry> = .init(listView: listView)
 
     private let mapper = ChatEntryMapper()
-    private let markdownCache: ChatMarkdownPackageCache = .shared
-    private let heightCache: ChatHeightCache = .shared
+    private let markdownCache: ChatMarkdownPackageCache
+    private let heightCache: ChatHeightCache
     private let renderGenerationLock = NSLock()
     private var _renderGeneration: UInt64 = 0
     private lazy var themeIdentity: Int = ChatMarkdownPackageCache.themeIdentity(for: theme)
@@ -75,18 +83,40 @@ final class HighPerformanceChatListView: UIView {
         return view
     }()
 
+    private var messagesById: [UUID: ChatMessage] = [:]
     private var rawEntries: [ChatEntry] = []
     private var entries: [ChatEntry] = []
     private var renderedEntries: [ChatEntry] = []
-    private var pendingEntries: [ChatEntry]?
-    private var pendingEntriesAnimated: Bool = false
-    private var pendingScrollToBottomAnimated: Bool = false
+    private var windowStartIndex: Int = 0
+    private var hasInitializedWindow: Bool = false
+    private var currentSessionId: String?
+    private var windowSessionToken: UInt64 = 0
+    private var isExpandingWindow: Bool = false
+    private var isApplyingSnapshot: Bool = false
+
+    private var hasPendingWindowCommit: Bool = false
+    private var pendingCommitAnimated: Bool = false
+    private var pendingCommitScrollToBottomAnimated: Bool = false
+    private var pendingCommitPreserveScrollAnchor: Bool = false
+
     private var expandedThoughtEntryIds: Set<String> = []
     private var mermaidRefreshSalt: Int = 0
     private var mermaidObserver: NSObjectProtocol?
     private var isAutoScrollingToBottom = true
     private var autoScrollTolerance: CGFloat = 4
     private var lastReportedAtBottom: Bool?
+    private var lastReportedCanScrollToLastPrompt: Bool?
+
+    // Testing hooks (internal visibility only)
+    var simulateUserScrollingForTesting: Bool = false
+    private(set) var lastPrewarmCountForTesting: Int = 0
+    var currentWindowStartIndexForTesting: Int { windowStartIndex }
+    var displayedEntriesForTesting: [ChatEntry] { renderedEntries }
+    var rawEntriesForTesting: [ChatEntry] { rawEntries }
+    var isAutoScrollingToBottomForTesting: Bool { isAutoScrollingToBottom }
+    var isExpandingWindowForTesting: Bool { isExpandingWindow }
+    var hasPendingWindowCommitForTesting: Bool { hasPendingWindowCommit }
+    var scrollViewForTesting: ListViewKit.ListView { listView }
 
     var actionHandlers: ChatEntryActionHandlers = .none
     var config: ChatRendererConfig = .default {
@@ -96,6 +126,7 @@ final class HighPerformanceChatListView: UIView {
     }
 
     var onAtBottomChanged: ((Bool) -> Void)?
+    var onCanScrollToLastPromptChanged: ((Bool) -> Void)?
 
     private(set) var theme: MarkdownTheme = .default {
         didSet {
@@ -107,7 +138,13 @@ final class HighPerformanceChatListView: UIView {
         }
     }
 
-    override init(frame: CGRect) {
+    init(
+        frame: CGRect = .zero,
+        markdownCache: ChatMarkdownPackageCache = .shared,
+        heightCache: ChatHeightCache = .shared
+    ) {
+        self.markdownCache = markdownCache
+        self.heightCache = heightCache
         super.init(frame: frame)
         backgroundColor = .clear
 
@@ -150,17 +187,121 @@ final class HighPerformanceChatListView: UIView {
         }
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        listView.layoutIfNeeded()
+        reportScrollStates()
+    }
+
     private func handleMermaidRenderDidFinish() {
         guard rawEntries.contains(where: { $0.kind == .assistantMermaid }) else { return }
         mermaidRefreshSalt &+= 1
-        let updated = visibleEntries(from: rawEntries)
-        applyEntries(updated, animated: false, scrollToBottomAnimated: false)
+        commitCurrentWindow(animated: false, scrollToBottomAnimated: false, preserveScrollAnchor: false)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    // MARK: - Pure Window & Scroll Helpers (TD-1 / UX-1 / UX-3)
+
+    static func initialWindowStartIndex(
+        for entries: [ChatEntry],
+        tailWindowSize: Int = tailWindowSize
+    ) -> Int {
+        guard entries.count > tailWindowSize else { return 0 }
+        let defaultStart = entries.count - tailWindowSize
+        guard let lastUserEntry = entries.last(where: { $0.kind == .userText || $0.kind == .userImages }) else {
+            return defaultStart
+        }
+        let lastPromptMessageId = lastUserEntry.messageId
+        if let lastPromptStartIndex = entries.firstIndex(where: {
+            $0.messageId == lastPromptMessageId && ($0.kind == .userText || $0.kind == .userImages)
+        }), lastPromptStartIndex < defaultStart {
+            return lastPromptStartIndex
+        }
+        return defaultStart
+    }
+
+    static func shouldResetWindow(
+        previousEntries: [ChatEntry],
+        newEntries: [ChatEntry],
+        previousSessionId: String?,
+        newSessionId: String?
+    ) -> Bool {
+        if let newSessionId, let previousSessionId, newSessionId != previousSessionId {
+            return true
+        }
+        if previousEntries.isEmpty || newEntries.isEmpty {
+            return true
+        }
+        if previousEntries.first?.messageId != newEntries.first?.messageId {
+            return true
+        }
+        return false
+    }
+
+    static func lastUserPromptTargetIndex(in entries: [ChatEntry]) -> Int? {
+        entries.lastIndex(where: { $0.kind == .userText || $0.kind == .userImages })
+    }
+
+    static func targetOffsetY(
+        for kind: ChatEntry.Kind,
+        rowRect: CGRect,
+        minimumOffsetY: CGFloat,
+        maximumOffsetY: CGFloat
+    ) -> CGFloat {
+        let rawTargetY: CGFloat
+        switch kind {
+        case .userImages:
+            rawTargetY = rowRect.minY - promptShortTopPadding
+        case .userText:
+            if rowRect.height <= promptLongTailVisibleHeight {
+                rawTargetY = rowRect.minY - promptShortTopPadding
+            } else {
+                rawTargetY = rowRect.maxY - promptLongTailVisibleHeight
+            }
+        default:
+            rawTargetY = rowRect.minY - promptShortTopPadding
+        }
+        return min(max(rawTargetY, minimumOffsetY), maximumOffsetY)
+    }
+
+    static func shouldShowScrollToLastPromptButton(
+        hasUserPrompt: Bool,
+        contentOffsetY: CGFloat,
+        clampedTargetY: CGFloat?,
+        minimumOffsetY: CGFloat,
+        maximumOffsetY: CGFloat,
+        isSlashOverlayEmpty: Bool = true
+    ) -> Bool {
+        guard hasUserPrompt, let clampedTargetY else { return false }
+        guard maximumOffsetY > minimumOffsetY + scrollToLastPromptScrollableThreshold else { return false }
+        guard abs(contentOffsetY - clampedTargetY) > scrollToLastPromptDistanceTolerance else { return false }
+        guard isSlashOverlayEmpty else { return false }
+        return true
+    }
+
+    /// Resolves the complete raw Markdown text for an AI `ChatMessage` across all `.message` segments,
+    /// preserving original ```mermaid fences while excluding hidden thoughts and tool calls (AC-15).
+    static func fullAssistantMarkdown(for message: ChatMessage) -> String {
+        if !message.segments.isEmpty {
+            let parts = message.segments.compactMap { segment -> String? in
+                guard segment.kind == .message else { return nil }
+                let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            if !parts.isEmpty {
+                return parts.joined(separator: "\n\n")
+            }
+        }
+        let lines = message.content.components(separatedBy: "\n")
+        let kept = lines.filter { !$0.hasPrefix("Tool call:") }
+        return kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Public Configuration & Rendering
 
     func setTheme(_ theme: MarkdownTheme) {
         self.theme = theme
@@ -169,6 +310,7 @@ final class HighPerformanceChatListView: UIView {
     func updateContentInsets(_ insets: UIEdgeInsets) {
         listView.contentInset = insets
         listView.scrollIndicatorInsets = insets
+        reportScrollStates()
     }
 
     private func nextRenderGeneration() -> UInt64 {
@@ -188,6 +330,7 @@ final class HighPerformanceChatListView: UIView {
 
     func render(
         messages: [ChatMessage],
+        sessionId: String? = nil,
         liveStatusText: String? = nil,
         failedDeliveryMessageIds: Set<UUID> = [],
         animated: Bool = true,
@@ -201,6 +344,11 @@ final class HighPerformanceChatListView: UIView {
         let thoughtThemeIdentity = self.thoughtThemeIdentity
         let expandedThoughtIdsSnapshot = self.expandedThoughtEntryIds
         let preprocessLinks = self.actionHandlers.onOpenLink != nil
+        let previousEntriesSnapshot = self.rawEntries
+        let previousSessionIdSnapshot = self.currentSessionId
+        let previousWindowStartSnapshot = self.windowStartIndex
+        let hadInitializedWindow = self.hasInitializedWindow
+
         updateQueue.async { [weak self] in
             guard let self, self.isCurrentRenderGeneration(generation) else { return }
             let newEntries = mapper.entries(
@@ -210,73 +358,258 @@ final class HighPerformanceChatListView: UIView {
             )
             guard self.isCurrentRenderGeneration(generation) else { return }
 
-            for (idx, entry) in newEntries.enumerated() {
-                if idx & 15 == 15, !self.isCurrentRenderGeneration(generation) {
-                    return
-                }
-                guard !entry.text.isEmpty else { continue }
-                let shouldPrewarm: Bool
-                let entryTheme: MarkdownTheme
-                let entryThemeId: Int
-                switch entry.kind {
-                case .assistantMarkdown, .assistantPlan:
-                    shouldPrewarm = true
-                    entryTheme = theme
-                    entryThemeId = themeIdentity
-                case .assistantThought:
-                    shouldPrewarm = entry.isStreaming || expandedThoughtIdsSnapshot.contains(entry.id)
-                    entryTheme = thoughtTheme
-                    entryThemeId = thoughtThemeIdentity
-                default:
-                    shouldPrewarm = false
-                    entryTheme = theme
-                    entryThemeId = themeIdentity
-                }
-                if shouldPrewarm {
-                    _ = markdownCache.package(
-                        for: entry.id,
-                        content: entry.text,
-                        theme: entryTheme,
-                        themeIdentity: entryThemeId,
-                        preprocessPathLinks: preprocessLinks
-                    )
-                }
+            let isReset = !hadInitializedWindow || Self.shouldResetWindow(
+                previousEntries: previousEntriesSnapshot,
+                newEntries: newEntries,
+                previousSessionId: previousSessionIdSnapshot,
+                newSessionId: sessionId
+            )
+            let initialStart = Self.initialWindowStartIndex(for: newEntries)
+            let prewarmStart: Int
+            if isReset {
+                prewarmStart = initialStart
+            } else {
+                prewarmStart = min(previousWindowStartSnapshot, initialStart)
             }
+            let clampedPrewarmStart = min(max(0, prewarmStart), newEntries.count)
+            let windowSlice = newEntries[clampedPrewarmStart..<newEntries.count]
+            let prewarmedCount = self.prewarmMarkdownEntries(
+                windowSlice,
+                generation: generation,
+                theme: theme,
+                themeIdentity: themeIdentity,
+                thoughtTheme: thoughtTheme,
+                thoughtThemeIdentity: thoughtThemeIdentity,
+                expandedThoughtIds: expandedThoughtIdsSnapshot,
+                preprocessLinks: preprocessLinks
+            )
+            guard let prewarmedCount, self.isCurrentRenderGeneration(generation) else { return }
 
-            guard self.isCurrentRenderGeneration(generation) else { return }
+            let messageLookup = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
+
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrentRenderGeneration(generation) else { return }
+                let mainReset = !self.hasInitializedWindow || Self.shouldResetWindow(
+                    previousEntries: self.rawEntries,
+                    newEntries: newEntries,
+                    previousSessionId: self.currentSessionId,
+                    newSessionId: sessionId
+                )
                 self.rawEntries = newEntries
+                self.messagesById = messageLookup
+                self.currentSessionId = sessionId
+                self.lastPrewarmCountForTesting = prewarmedCount
                 self.pruneExpandedThoughtState(using: newEntries)
-                let visibleEntries = self.visibleEntries(from: newEntries)
-                let diff = ChatRenderDiff.make(old: self.renderedEntries, new: visibleEntries)
-                if diff.isEmpty {
-                    self.flushPendingEntriesIfPossible()
-                    return
+
+                let mainInitialStart = Self.initialWindowStartIndex(for: newEntries)
+                if mainReset {
+                    self.windowSessionToken &+= 1
+                    self.windowStartIndex = mainInitialStart
+                    self.hasInitializedWindow = true
+                    self.isExpandingWindow = false
+                    self.hasPendingWindowCommit = false
+                    self.pendingCommitAnimated = false
+                    self.pendingCommitScrollToBottomAnimated = false
+                    self.pendingCommitPreserveScrollAnchor = false
+                    self.isAutoScrollingToBottom = true
+                } else {
+                    self.windowStartIndex = min(self.windowStartIndex, mainInitialStart)
                 }
-                self.applyEntries(
-                    visibleEntries,
+
+                self.commitCurrentWindow(
                     animated: animated,
-                    scrollToBottomAnimated: scrollToBottomAnimated
+                    scrollToBottomAnimated: scrollToBottomAnimated,
+                    preserveScrollAnchor: false
                 )
             }
         }
     }
 
+    /// Prewarms only the provided entry slice. Returns `nil` if cancelled by a newer render generation.
+    private func prewarmMarkdownEntries<S: Collection>(
+        _ slice: S,
+        generation: UInt64?,
+        theme: MarkdownTheme,
+        themeIdentity: Int,
+        thoughtTheme: MarkdownTheme,
+        thoughtThemeIdentity: Int,
+        expandedThoughtIds: Set<String>,
+        preprocessLinks: Bool
+    ) -> Int? where S.Element == ChatEntry {
+        var prewarmedCount = 0
+        for (idx, entry) in slice.enumerated() {
+            if let generation, idx & 15 == 15, !isCurrentRenderGeneration(generation) {
+                return nil
+            }
+            guard !entry.text.isEmpty else { continue }
+            let shouldPrewarm: Bool
+            let entryTheme: MarkdownTheme
+            let entryThemeId: Int
+            switch entry.kind {
+            case .assistantMarkdown, .assistantPlan:
+                shouldPrewarm = true
+                entryTheme = theme
+                entryThemeId = themeIdentity
+            case .assistantThought:
+                shouldPrewarm = entry.isStreaming || expandedThoughtIds.contains(entry.id)
+                entryTheme = thoughtTheme
+                entryThemeId = thoughtThemeIdentity
+            default:
+                shouldPrewarm = false
+                entryTheme = theme
+                entryThemeId = themeIdentity
+            }
+            if shouldPrewarm {
+                _ = markdownCache.package(
+                    for: entry.id,
+                    content: entry.text,
+                    theme: entryTheme,
+                    themeIdentity: entryThemeId,
+                    preprocessPathLinks: preprocessLinks
+                )
+                prewarmedCount += 1
+            }
+        }
+        return prewarmedCount
+    }
+
+    // MARK: - Top Window Progressive Expansion (TD-1)
+
+    private func maybeTriggerTopWindowExpansionIfNeeded() {
+        guard !isAutoScrollingToBottom,
+              !isApplyingSnapshot,
+              !isExpandingWindow,
+              windowStartIndex > 0,
+              listView.contentSize.height > listView.bounds.height else {
+            return
+        }
+        let distanceFromTop = listView.contentOffset.y - listView.minimumContentOffset.y
+        guard distanceFromTop <= Self.topExpansionThreshold else { return }
+
+        let oldStart = windowStartIndex
+        let newStart = max(0, oldStart - Self.prependBatchSize)
+        guard newStart < oldStart, oldStart <= rawEntries.count else { return }
+
+        let prefixSlice = Array(rawEntries[newStart..<oldStart])
+        let expectedSessionToken = windowSessionToken
+        let theme = self.theme
+        let themeIdentity = self.themeIdentity
+        let thoughtTheme = self.thoughtTheme
+        let thoughtThemeIdentity = self.thoughtThemeIdentity
+        let expandedThoughtIdsSnapshot = self.expandedThoughtEntryIds
+        let preprocessLinks = self.actionHandlers.onOpenLink != nil
+
+        isExpandingWindow = true
+
+        updateQueue.async { [weak self] in
+            guard let self else { return }
+            let prewarmedCount = self.prewarmMarkdownEntries(
+                prefixSlice,
+                generation: nil,
+                theme: theme,
+                themeIdentity: themeIdentity,
+                thoughtTheme: thoughtTheme,
+                thoughtThemeIdentity: thoughtThemeIdentity,
+                expandedThoughtIds: expandedThoughtIdsSnapshot,
+                preprocessLinks: preprocessLinks
+            ) ?? 0
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.windowSessionToken == expectedSessionToken else { return }
+                self.isExpandingWindow = false
+                self.lastPrewarmCountForTesting = prewarmedCount
+                self.windowStartIndex = min(self.windowStartIndex, newStart)
+                self.commitCurrentWindow(
+                    animated: false,
+                    scrollToBottomAnimated: false,
+                    preserveScrollAnchor: true
+                )
+            }
+        }
+    }
+
+    // MARK: - Scrolling & UX-1 Last Prompt Jump
+
     func scrollToBottom(animated: Bool = true) {
         let target = listView.maximumContentOffset
         if abs(listView.contentOffset.y - target.y) <= 0.5 {
             isAutoScrollingToBottom = true
-            reportAtBottomIfChanged(true)
+            reportScrollStates(forceAtBottom: true)
             return
         }
         if animated {
             listView.scroll(to: target)
         } else {
+            listView.cancelCurrentScrolling()
             listView.setContentOffset(target, animated: false)
         }
         isAutoScrollingToBottom = true
-        reportAtBottomIfChanged(true)
+        reportScrollStates(forceAtBottom: true)
+    }
+
+    func scrollToLastUserPrompt(animated: Bool = true) {
+        isAutoScrollingToBottom = false
+        guard let targetY = clampedLastUserPromptTargetY() else {
+            reportScrollStates()
+            return
+        }
+        let targetPoint = CGPoint(x: listView.contentOffset.x, y: targetY)
+        if animated {
+            listView.scroll(to: targetPoint)
+        } else {
+            listView.cancelCurrentScrolling()
+            listView.setContentOffset(targetPoint, animated: false)
+            listView.layoutIfNeeded()
+        }
+        reportScrollStates()
+    }
+
+    func clampedLastUserPromptTargetY() -> CGFloat? {
+        guard let targetIndex = Self.lastUserPromptTargetIndex(in: renderedEntries) else {
+            return nil
+        }
+        let entry = renderedEntries[targetIndex]
+        let rowRect = rectForEntry(at: targetIndex, in: renderedEntries)
+        return Self.targetOffsetY(
+            for: entry.kind,
+            rowRect: rowRect,
+            minimumOffsetY: listView.minimumContentOffset.y,
+            maximumOffsetY: listView.maximumContentOffset.y
+        )
+    }
+
+    func rectForEntry(at index: Int, in currentEntries: [ChatEntry]) -> CGRect {
+        guard currentEntries.indices.contains(index) else { return .zero }
+        let liveRect = listView.rectForRow(at: index)
+        if liveRect != .zero {
+            return liveRect
+        }
+        var y: CGFloat = listView.topInset
+        for i in 0..<index {
+            y += listView(listView, heightFor: currentEntries[i], at: i)
+        }
+        let height = listView(listView, heightFor: currentEntries[index], at: index)
+        return CGRect(x: 0, y: y, width: listView.bounds.width, height: height)
+    }
+
+    private func computeCanScrollToLastPrompt() -> Bool {
+        let targetIndex = Self.lastUserPromptTargetIndex(in: renderedEntries)
+        let clampedTarget = clampedLastUserPromptTargetY()
+        return Self.shouldShowScrollToLastPromptButton(
+            hasUserPrompt: targetIndex != nil,
+            contentOffsetY: listView.contentOffset.y,
+            clampedTargetY: clampedTarget,
+            minimumOffsetY: listView.minimumContentOffset.y,
+            maximumOffsetY: listView.maximumContentOffset.y,
+            isSlashOverlayEmpty: true
+        )
+    }
+
+    private func reportScrollStates(forceAtBottom: Bool? = nil) {
+        let atBottom = forceAtBottom ?? isContentOffsetNearBottom()
+        reportAtBottomIfChanged(atBottom)
+        reportCanScrollToLastPromptIfChanged(computeCanScrollToLastPrompt())
     }
 
     private func updateAutoScrollingFromCurrentOffset() {
@@ -284,7 +617,7 @@ final class HighPerformanceChatListView: UIView {
         if isNearBottom {
             isAutoScrollingToBottom = true
         }
-        reportAtBottomIfChanged(isNearBottom)
+        reportScrollStates(forceAtBottom: isNearBottom)
         flushPendingEntriesIfPossible()
     }
 
@@ -298,6 +631,14 @@ final class HighPerformanceChatListView: UIView {
         onAtBottomChanged?(isAtBottom)
     }
 
+    private func reportCanScrollToLastPromptIfChanged(_ canScroll: Bool) {
+        guard lastReportedCanScrollToLastPrompt != canScroll else { return }
+        lastReportedCanScrollToLastPrompt = canScroll
+        onCanScrollToLastPromptChanged?(canScroll)
+    }
+
+    // MARK: - Window Slicing & Atomic Safe-Point Commit
+
     private func isThoughtExpanded(for entry: ChatEntry) -> Bool {
         entry.isStreaming || expandedThoughtEntryIds.contains(entry.id)
     }
@@ -307,8 +648,14 @@ final class HighPerformanceChatListView: UIView {
         expandedThoughtEntryIds.formIntersection(validIds)
     }
 
-    private func visibleEntries(from rawEntries: [ChatEntry]) -> [ChatEntry] {
-        rawEntries.map { entry in
+    private func currentWindowVisibleEntries() -> [ChatEntry] {
+        let start = min(max(0, windowStartIndex), rawEntries.count)
+        let sliced = rawEntries[start..<rawEntries.count]
+        return visibleEntries(from: sliced)
+    }
+
+    private func visibleEntries<S: Collection>(from entries: S) -> [ChatEntry] where S.Element == ChatEntry {
+        entries.map { entry in
             switch entry.kind {
             case .assistantThought:
                 let expanded = isThoughtExpanded(for: entry)
@@ -339,64 +686,128 @@ final class HighPerformanceChatListView: UIView {
             expandedThoughtEntryIds.insert(entryId)
         }
 
-        let visibleEntries = visibleEntries(from: rawEntries)
-        let diff = ChatRenderDiff.make(old: renderedEntries, new: visibleEntries)
-        guard !diff.isEmpty else { return }
-        applyEntries(
-            visibleEntries,
-            animated: true,
-            scrollToBottomAnimated: true
-        )
+        commitCurrentWindow(animated: true, scrollToBottomAnimated: true, preserveScrollAnchor: false)
     }
 
-    private func applyEntries(
-        _ visibleEntries: [ChatEntry],
+    private func commitCurrentWindow(
         animated: Bool,
-        scrollToBottomAnimated: Bool
+        scrollToBottomAnimated: Bool,
+        preserveScrollAnchor: Bool
     ) {
         if shouldDeferEntriesApplication() {
-            pendingEntries = visibleEntries
-            pendingEntriesAnimated = pendingEntriesAnimated || animated
-            pendingScrollToBottomAnimated = pendingScrollToBottomAnimated || scrollToBottomAnimated
+            hasPendingWindowCommit = true
+            pendingCommitAnimated = pendingCommitAnimated || animated
+            pendingCommitScrollToBottomAnimated = pendingCommitScrollToBottomAnimated || scrollToBottomAnimated
+            pendingCommitPreserveScrollAnchor = pendingCommitPreserveScrollAnchor || preserveScrollAnchor
             return
         }
 
-        pendingEntries = nil
-        pendingEntriesAnimated = false
-        pendingScrollToBottomAnimated = false
-        renderedEntries = visibleEntries
-        entries = visibleEntries
-        dataSource.applySnapshot(using: visibleEntries, animatingDifferences: animated)
+        hasPendingWindowCommit = false
+        pendingCommitAnimated = false
+        pendingCommitScrollToBottomAnimated = false
+        pendingCommitPreserveScrollAnchor = false
+
+        let newVisible = currentWindowVisibleEntries()
+        let diff = ChatRenderDiff.make(old: renderedEntries, new: newVisible)
+        if diff.isEmpty {
+            reportScrollStates()
+            return
+        }
+
+        let detectedPrepend: Bool = {
+            guard !isAutoScrollingToBottom,
+                  let oldFirstId = renderedEntries.first?.id,
+                  let newIndexOfOldFirst = newVisible.firstIndex(where: { $0.id == oldFirstId }) else {
+                return false
+            }
+            return newIndexOfOldFirst > 0
+        }()
+        let shouldPreserveAnchor = preserveScrollAnchor || detectedPrepend
+
+        if shouldPreserveAnchor && !renderedEntries.isEmpty {
+            let anchorIndex = firstVisibleAnchorIndex(in: renderedEntries)
+            let anchorEntryId = renderedEntries[anchorIndex].id
+            let oldAnchorRect = rectForEntry(at: anchorIndex, in: renderedEntries)
+            let oldOffsetY = listView.contentOffset.y
+            let oldRelativeY = oldAnchorRect.minY - oldOffsetY
+
+            isApplyingSnapshot = true
+            renderedEntries = newVisible
+            entries = newVisible
+            dataSource.applySnapshot(using: newVisible, animatingDifferences: false)
+            listView.layoutIfNeeded()
+
+            if let newAnchorIndex = newVisible.firstIndex(where: { $0.id == anchorEntryId }) {
+                let newAnchorRect = rectForEntry(at: newAnchorIndex, in: newVisible)
+                let rawTargetY = newAnchorRect.minY - oldRelativeY
+                let clampedTargetY = min(
+                    max(rawTargetY, listView.minimumContentOffset.y),
+                    listView.maximumContentOffset.y
+                )
+                listView.cancelCurrentScrolling()
+                listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: clampedTargetY), animated: false)
+                listView.layoutIfNeeded()
+            }
+            isApplyingSnapshot = false
+            reportScrollStates()
+            return
+        }
+
+        isApplyingSnapshot = true
+        renderedEntries = newVisible
+        entries = newVisible
+        dataSource.applySnapshot(using: newVisible, animatingDifferences: animated)
+        listView.layoutIfNeeded()
+        isApplyingSnapshot = false
+
         if isAutoScrollingToBottom {
             scrollToBottom(animated: scrollToBottomAnimated)
+        } else {
+            reportScrollStates()
         }
     }
 
-    private func shouldDeferEntriesApplication() -> Bool {
+    private func firstVisibleAnchorIndex(in currentEntries: [ChatEntry]) -> Int {
+        if let firstVisible = listView.indicesForVisibleRows.first,
+           currentEntries.indices.contains(firstVisible) {
+            return firstVisible
+        }
+        let visibleTop = listView.contentOffset.y
+        for idx in currentEntries.indices {
+            let rect = rectForEntry(at: idx, in: currentEntries)
+            if rect.maxY > visibleTop {
+                return idx
+            }
+        }
+        return 0
+    }
+
+    func shouldDeferEntriesApplication() -> Bool {
         if isAutoScrollingToBottom {
             return false
         }
-        return listView.isTracking || listView.isDragging || listView.isDecelerating
+        return simulateUserScrollingForTesting
+            || listView.isTracking
+            || listView.isDragging
+            || listView.isDecelerating
     }
 
     private func flushPendingEntriesIfPossible() {
         guard !shouldDeferEntriesApplication() else { return }
-        guard let pendingEntries else { return }
-        let animated = pendingEntriesAnimated
-        let scrollToBottomAnimated = pendingScrollToBottomAnimated
-        self.pendingEntries = nil
-        pendingEntriesAnimated = false
-        pendingScrollToBottomAnimated = false
+        guard hasPendingWindowCommit else { return }
+        let animated = pendingCommitAnimated
+        let scrollToBottomAnimated = pendingCommitScrollToBottomAnimated
+        let preserveScrollAnchor = pendingCommitPreserveScrollAnchor
+        hasPendingWindowCommit = false
+        pendingCommitAnimated = false
+        pendingCommitScrollToBottomAnimated = false
+        pendingCommitPreserveScrollAnchor = false
 
-        let diff = ChatRenderDiff.make(old: renderedEntries, new: pendingEntries)
-        guard !diff.isEmpty else { return }
-
-        renderedEntries = pendingEntries
-        entries = pendingEntries
-        dataSource.applySnapshot(using: pendingEntries, animatingDifferences: animated)
-        if isAutoScrollingToBottom {
-            scrollToBottom(animated: scrollToBottomAnimated)
-        }
+        commitCurrentWindow(
+            animated: animated,
+            scrollToBottomAnimated: scrollToBottomAnimated,
+            preserveScrollAnchor: preserveScrollAnchor
+        )
     }
 
     private func boundingHeight(for text: String, font: UIFont, width: CGFloat, lineLimit: Int = 0) -> CGFloat {
@@ -423,7 +834,7 @@ final class HighPerformanceChatListView: UIView {
 extension HighPerformanceChatListView: UIScrollViewDelegate {
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         isAutoScrollingToBottom = false
-        reportAtBottomIfChanged(false)
+        reportScrollStates(forceAtBottom: false)
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
@@ -437,7 +848,9 @@ extension HighPerformanceChatListView: UIScrollViewDelegate {
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        reportAtBottomIfChanged(isContentOffsetNearBottom())
+        guard !isApplyingSnapshot else { return }
+        reportScrollStates()
+        maybeTriggerTopWindowExpansionIfNeeded()
     }
 }
 
@@ -536,14 +949,12 @@ extension HighPerformanceChatListView: ListViewAdapter {
         let height: CGFloat
         switch entry.kind {
         case .userText:
-            let maxBubbleWidth = UserTextRowView.maxBubbleWidth(
-                for: width,
-                showsRetryButton: entry.showsRetryButton
+            height = UserTextRowView.measuredRowHeight(
+                for: entry.text,
+                rowWidth: width,
+                showsRetryButton: entry.showsRetryButton,
+                isImagePlaceholder: entry.isImagePlaceholder
             )
-            let textWidth = max(0, maxBubbleWidth - 20)
-            let textHeight = boundingHeight(for: entry.text, font: .preferredFont(forTextStyle: .callout), width: textWidth)
-            let bubbleHeight = textHeight + 14
-            height = entry.showsRetryButton ? max(bubbleHeight, UserTextRowView.retryButtonSize) : bubbleHeight
 
         case .userImages:
             height = 80
@@ -634,7 +1045,11 @@ extension HighPerformanceChatListView: ListViewAdapter {
                 text: entry.text,
                 messageId: entry.messageId,
                 showsRetryButton: entry.showsRetryButton,
-                onRetry: actionHandlers.onRetryFailedMessage
+                isImagePlaceholder: entry.isImagePlaceholder,
+                onRetry: actionHandlers.onRetryFailedMessage,
+                onDeleteFailedMessage: actionHandlers.onDeleteFailedMessage,
+                onCopyFullText: actionHandlers.onCopyFullText,
+                onSelectText: actionHandlers.onSelectText
             )
 
         case let row as UserImagesRowView:
@@ -642,7 +1057,8 @@ extension HighPerformanceChatListView: ListViewAdapter {
                 images: entry.images,
                 messageId: entry.messageId,
                 showsRetryButton: entry.showsRetryButton,
-                onRetry: actionHandlers.onRetryFailedMessage
+                onRetry: actionHandlers.onRetryFailedMessage,
+                onDeleteFailedMessage: actionHandlers.onDeleteFailedMessage
             )
 
         case let row as MarkdownRowView:
@@ -654,11 +1070,21 @@ extension HighPerformanceChatListView: ListViewAdapter {
                 themeIdentity: themeIdentity,
                 preprocessPathLinks: preprocessLinks
             )
+            let resolvedCopyText: String
+            if entry.kind == .assistantMarkdown, let fullMessage = messagesById[entry.messageId] {
+                let merged = Self.fullAssistantMarkdown(for: fullMessage)
+                resolvedCopyText = merged.isEmpty ? entry.text : merged
+            } else {
+                resolvedCopyText = entry.text
+            }
             row.setMarkdown(
                 package,
                 renderToken: "\(entry.id)#\(entry.contentHash)",
                 accessibleText: entry.text,
-                onOpenLink: actionHandlers.onOpenLink
+                copyableText: resolvedCopyText,
+                onOpenLink: actionHandlers.onOpenLink,
+                onCopyFullText: actionHandlers.onCopyFullText,
+                onSelectText: actionHandlers.onSelectText
             )
 
         case let row as ThoughtRowView:
@@ -713,7 +1139,11 @@ extension HighPerformanceChatListView: ListViewAdapter {
             )
 
         case let row as SystemRowView:
-            row.text = entry.text
+            row.configure(
+                text: entry.text,
+                onCopyFullText: actionHandlers.onCopyFullText,
+                onSelectText: actionHandlers.onSelectText
+            )
 
         case let row as StreamingIndicatorRowView:
             row.text = entry.text

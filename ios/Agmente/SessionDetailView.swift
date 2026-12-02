@@ -35,6 +35,7 @@ struct SessionDetailView: View {
     @State private var transcriptState = ChatTranscriptState()
     @State private var scrollViewHeight: CGFloat = 0
     @State private var isAtBottom = true
+    @State private var canScrollToLastPrompt = false
     @State private var composerHeight: CGFloat = 0
     @State private var scrollToBottomAction: (() -> Void)?
     @State private var scrollPosition: UUID?
@@ -43,8 +44,11 @@ struct SessionDetailView: View {
     @State var dismissedSlashOffset: Int?
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) var colorScheme
     @State private var activeSheet: SessionSheetDestination?
     @State private var showLinkOfflineAlert = false
+    @State private var showCopiedToast = false
+    @State private var copiedToastTask: Task<Void, Never>?
 
     private var mermaidSVGProvider: ((String, Bool) async -> Result<String, Error>)? {
         return { source, isDark in
@@ -135,6 +139,30 @@ struct SessionDetailView: View {
             )
         case .mermaidFullscreen(let source):
             MermaidFullscreenSheet(source: source)
+        case .textSelection(let text):
+            TextSelectionSheet(
+                text: text,
+                onCopyAll: {
+                    handleCopyFullText(text)
+                }
+            )
+        }
+    }
+
+    private func handleCopyFullText(_ text: String) {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
+        copiedToastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.18)) {
+            showCopiedToast = true
+        }
+        copiedToastTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2200))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) {
+                showCopiedToast = false
+            }
         }
     }
 
@@ -149,7 +177,7 @@ struct SessionDetailView: View {
 
                 composer
                     .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 6)
                     .fixedSize(horizontal: false, vertical: true)
                     .background(
                         GeometryReader { proxy in
@@ -163,26 +191,46 @@ struct SessionDetailView: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            if shouldShowScrollToBottomButton {
-                Button(action: scrollTranscriptToBottom) {
-                    if #available(iOS 26, *) {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .padding(12)
-                            .glassEffect(.regular.interactive(), in: .circle)
-                    } else {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .padding(10)
-                            .background(.ultraThinMaterial, in: Circle())
+            if shouldShowScrollToLastPromptButton || shouldShowScrollToBottomButton {
+                VStack(spacing: 10) {
+                    if shouldShowScrollToLastPromptButton {
+                        Button(action: scrollTranscriptToLastPrompt) {
+                            floatingScrollButtonIcon(systemName: "arrow.up.to.line")
+                        }
+                        .accessibilityIdentifier("acp-scroll-to-last-prompt-button")
+                        .accessibilityLabel(String(localized: "Scroll to latest prompt"))
+                    }
+                    if shouldShowScrollToBottomButton {
+                        Button(action: scrollTranscriptToBottom) {
+                            floatingScrollButtonIcon(systemName: "arrow.down")
+                        }
+                        .accessibilityIdentifier("acp-scroll-to-bottom-button")
+                        .accessibilityLabel(String(localized: "Scroll to bottom"))
                     }
                 }
                 .padding(.trailing, 16)
                 .padding(.bottom, composerHeight + 24)
-                .accessibilityLabel("Scroll to bottom")
                 .zIndex(2)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if showCopiedToast {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.footnote.weight(.semibold))
+                    Text("Copied")
+                        .font(.footnote.weight(.semibold))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.regularMaterial, in: Capsule())
+                .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+                .padding(.bottom, composerHeight + 24)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("acp-copied-toast")
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                .zIndex(4)
             }
         }
         .overlay(alignment: .bottom) {
@@ -390,6 +438,29 @@ struct SessionDetailView: View {
         } message: {
             Text("Connect to the server before viewing remote files or directories.")
         }
+        .alert(
+            String(localized: "Message Too Large"),
+            isPresented: Binding(
+                get: { sessionViewModel.payloadSizeErrorMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        sessionViewModel.payloadSizeErrorMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                sessionViewModel.payloadSizeErrorMessage = nil
+            }
+        } message: {
+            if let message = sessionViewModel.payloadSizeErrorMessage {
+                Text(message)
+            }
+        }
+        .onDisappear {
+            copiedToastTask?.cancel()
+            copiedToastTask = nil
+        }
     }
 }
 
@@ -399,10 +470,31 @@ private extension SessionDetailView {
         highPerformanceChatTranscript
     }
 
+    @ViewBuilder
+    func floatingScrollButtonIcon(systemName: String) -> some View {
+        if #available(iOS 26, *) {
+            Image(systemName: systemName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .padding(12)
+                .glassEffect(.regular.interactive(), in: .circle)
+        } else {
+            Image(systemName: systemName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .padding(10)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+    }
+
     func scrollTranscriptToBottom() {
         transcriptState.scrollToBottom(animated: true)
         transcriptState.isAtBottom = true
         isAtBottom = true
+    }
+
+    func scrollTranscriptToLastPrompt() {
+        transcriptState.scrollToLastUserPrompt(animated: true)
     }
 
     var chatTranscript: some View {
@@ -536,10 +628,15 @@ private extension SessionDetailView {
         !isAtBottom && !sessionViewModel.chatMessages.isEmpty && visibleSlashCommands.isEmpty
     }
 
+    private var shouldShowScrollToLastPromptButton: Bool {
+        canScrollToLastPrompt && !sessionViewModel.chatMessages.isEmpty && visibleSlashCommands.isEmpty
+    }
+
     var highPerformanceChatTranscript: some View {
         ChatTranscriptContainerView(
             state: transcriptState,
             messages: sessionViewModel.chatMessages,
+            sessionId: serverViewModel.sessionId,
             liveStatusText: sessionViewModel.liveActivityStatus,
             failedDeliveryMessageIds: sessionViewModel.failedDeliveryMessageIds,
             contentInsets: .zero,
@@ -560,13 +657,25 @@ private extension SessionDetailView {
                 },
                 onOpenMermaidFullscreen: { source in
                     activeSheet = .mermaidFullscreen(source: source)
+                },
+                onCopyFullText: { text in
+                    handleCopyFullText(text)
+                },
+                onSelectText: { text in
+                    activeSheet = .textSelection(text: text)
                 }
             ),
             onAtBottomChanged: { value in
                 isAtBottom = value
             },
+            onCanScrollToLastPromptChanged: { value in
+                canScrollToLastPrompt = value
+            },
             onRetryFailedMessage: { msgId in
                 sessionViewModel.restoreFailedDelivery(for: msgId)
+            },
+            onDeleteFailedMessage: { msgId in
+                sessionViewModel.dismissFailedDelivery(for: msgId)
             }
         )
         .overlay(alignment: .top) {
