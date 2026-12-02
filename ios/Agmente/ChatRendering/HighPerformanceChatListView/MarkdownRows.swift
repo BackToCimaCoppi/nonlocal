@@ -8,6 +8,7 @@ final class MarkdownRowView: BaseRowView, UIContextMenuInteractionDelegate {
     private weak var boundScrollView: UIScrollView?
     private var renderedToken: String?
     private var copyableText: String = ""
+    private var copyTextProvider: (() -> String)?
     private var onCopyFullText: ((String) -> Void)?
     private var onSelectText: ((String) -> Void)?
 
@@ -41,6 +42,7 @@ final class MarkdownRowView: BaseRowView, UIContextMenuInteractionDelegate {
         renderToken: String,
         accessibleText: String? = nil,
         copyableText: String? = nil,
+        copyTextProvider: (() -> String)? = nil,
         onOpenLink: ((String) -> Void)? = nil,
         onCopyFullText: ((String) -> Void)? = nil,
         onSelectText: ((String) -> Void)? = nil
@@ -52,6 +54,7 @@ final class MarkdownRowView: BaseRowView, UIContextMenuInteractionDelegate {
         }
         // Always update linkHandler and context-menu state BEFORE renderedToken early return to prevent stale closures on reuse (AC-505 / AC-17).
         self.copyableText = copyableText ?? accessibleText ?? ""
+        self.copyTextProvider = copyTextProvider
         self.onCopyFullText = onCopyFullText
         self.onSelectText = onSelectText
         if let onOpenLink {
@@ -75,13 +78,15 @@ final class MarkdownRowView: BaseRowView, UIContextMenuInteractionDelegate {
         super.prepareForReuse()
         markdownView.linkHandler = nil
         copyableText = ""
+        copyTextProvider = nil
         onCopyFullText = nil
         onSelectText = nil
     }
 
     private func buildContextMenu() -> UIMenu? {
-        guard !copyableText.isEmpty else { return nil }
-        let textSnapshot = copyableText
+        let resolvedText = copyTextProvider?() ?? copyableText
+        let textSnapshot = resolvedText.isEmpty ? copyableText : resolvedText
+        guard !textSnapshot.isEmpty else { return nil }
         let copyAction = UIAction(
             title: AppLocalization.localized("Copy Full Text"),
             image: UIImage(systemName: "doc.on.doc")

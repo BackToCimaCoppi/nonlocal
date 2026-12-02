@@ -1077,11 +1077,22 @@ extension HighPerformanceChatListView: ListViewAdapter {
             } else {
                 resolvedCopyText = entry.text
             }
+            let messageId = entry.messageId
+            let entryKind = entry.kind
+            let fallbackText = entry.text
             row.setMarkdown(
                 package,
                 renderToken: "\(entry.id)#\(entry.contentHash)",
                 accessibleText: entry.text,
                 copyableText: resolvedCopyText,
+                copyTextProvider: { [weak self] in
+                    guard entryKind == .assistantMarkdown,
+                          let fullMessage = self?.messagesById[messageId] else {
+                        return fallbackText
+                    }
+                    let merged = Self.fullAssistantMarkdown(for: fullMessage)
+                    return merged.isEmpty ? fallbackText : merged
+                },
                 onOpenLink: actionHandlers.onOpenLink,
                 onCopyFullText: actionHandlers.onCopyFullText,
                 onSelectText: actionHandlers.onSelectText
