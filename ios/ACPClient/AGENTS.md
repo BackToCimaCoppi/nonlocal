@@ -25,6 +25,7 @@ Typed ACP + Nonlocal Bridge transport/service Swift package used by the Nonlocal
 - Filesystem (`-32011..-32016`) and session deletion (`-32021..-32024`) extension errors map via `NonlocalFsErrorCode` / `NonlocalDeleteErrorCode` through `ACPServiceError.rpcCode`.
 - `ACPSessionListParser` treats explicit `"title": null` or `""` as intentionally blank, falling back to `"prompt"` only when `"title"` key is absent.
 - `ACPSessionUpdateHandler` accepts both `currentModeId` and legacy `modeId` on `current_mode_update`, ignoring empty/whitespace-only values.
+- `ACPSessionUpdateParser` and `ACPSessionUpdateHandler` parse `user_message_chunk` image content blocks (both single-object and array `content`, with or without `data`, and mixed text+image) into pure Swift structured events (zero UIKit dependency) so image-only user turns are preserved on history replay.
 - `NonlocalSessionSnapshot` parses optional `availableCommands` (`[]` when absent).
 
 ## Transport & Reconnection Invariants
