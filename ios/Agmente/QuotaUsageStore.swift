@@ -79,7 +79,7 @@ enum QuotaUsageMerger {
         return standard.date(from: value)
     }
 
-    /// Evaluates whether `incoming` should replace `current` per DP-1.2 / AC-104:
+    /// Evaluates whether `incoming` should replace `current`:
     /// 1. First snapshot (`current == nil`) is always accepted.
     /// 2. If `current.fetchedAt` is dirty (> 30s in the future relative to `now`) and `incoming` has a valid `fetchedAt`,
     ///    accept the bridge's authoritative reading to self-heal clock skew.
@@ -155,7 +155,7 @@ enum QuotaUsageMerger {
     }
 
     /// Computes the next foreground poll delay: `max(1s, ttl - effectiveAge)`.
-    /// TD-3: When a snapshot carries `lastError != nil` and is stale (`ageSeconds >= ttl` or
+    /// When a snapshot carries `lastError != nil` and is stale (`ageSeconds >= ttl` or
     /// expired `fetchedAt`), enforces full `ttl` backoff instead of a 1.0s tight loop.
     static func nextRefreshDelay(
         snapshot: NonlocalUsageResult?,

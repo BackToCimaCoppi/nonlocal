@@ -382,7 +382,7 @@ test('AC-30, AC-31, AC-66: buffer FIFO truncation, worker crash isolation, #4c w
   assert.equal(restoredSnap.staleSessionIds.includes('s4d'), false);
 });
 
-test('V5 TD-6 AC-49: ask_question exact case-insensitive exclusion across title/name/toolName/kind, ignoredToolCallIds re-entry guard, late removal, and nonlocal/sync omission semantics', async () => {
+test('ask_question exact case-insensitive exclusion across title/name/toolName/kind, ignoredToolCallIds re-entry guard, late removal, and nonlocal/sync omission semantics', async () => {
   const cases = [
     {
       label: 'title exact lowercase',
@@ -579,7 +579,7 @@ test('V5 TD-6 AC-49: ask_question exact case-insensitive exclusion across title/
   }
 });
 
-test('V5 TD-6 AC-50: ordinary background tool and ask_question_helper substring keep DEC-20/#4c 5m watch window and hasUnresolvedToolCalls:true', async () => {
+test('ordinary background tool and ask_question_helper substring keep default 5m watch window and hasUnresolvedToolCalls:true', async () => {
   const negativeCases = [
     { sid: 'sess-normal-tool', tcId: 'tc-open', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-open', status: 'in_progress', title: 'run_command' } },
     { sid: 'sess-substr-title', tcId: 'tc-sub-title', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-sub-title', status: 'in_progress', title: 'ask_question_helper' } },
@@ -588,7 +588,7 @@ test('V5 TD-6 AC-50: ordinary background tool and ask_question_helper substring 
     { sid: 'sess-substr-kind', tcId: 'tc-sub-kind', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-sub-kind', status: 'in_progress', kind: 'ask_question_helper' } },
   ];
 
-  // 1. Unit verification including DEC-20/#4c default 5-minute watch window
+  // 1. Unit verification including default 5-minute watch window
   for (let i = 0; i < negativeCases.length; i++) {
     const nc = negativeCases[i];
     const sync = new SessionSyncManager();
@@ -613,7 +613,7 @@ test('V5 TD-6 AC-50: ordinary background tool and ask_question_helper substring 
     assert.equal(
       sync.isSessionWatched(nc.sid, beforeDoneMs + 4 * 60 * 1000),
       true,
-      `${nc.sid}: must remain watched inside DEC-20/#4c 5m window`
+      `${nc.sid}: must remain watched inside default 5m window`
     );
     assert.equal(
       sync.isSessionWatched(nc.sid, afterDoneMs + 5 * 60 * 1000 + 1000),

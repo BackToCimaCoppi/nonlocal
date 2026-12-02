@@ -555,7 +555,7 @@ extension ServerViewModel {
         }
     }
 
-    /// Send single session/list request (SD-1.8 / SC-AC-047).
+    /// Send single session/list request.
     private func sendSessionList(service: ACPService) {
         listFetchGeneration &+= 1
         activeListFetchGeneration = listFetchGeneration
@@ -699,7 +699,7 @@ extension ServerViewModel {
             return false
         }
 
-        // TD-7: Synchronous 12 MB payload size gate before mutating chatMessages or spawning async send Task
+        // Synchronous 12 MB payload size gate before mutating chatMessages or spawning async send Task
         let initialSessionId = sessionId
         var targetSessionId = initialSessionId
         var targetVM = sessionViewModel(for: targetSessionId)
@@ -789,7 +789,7 @@ extension ServerViewModel {
                             resolvedSessionIds.removeValue(forKey: placeholderId)
                         }
                     } catch {
-                        // T5 SD-4.4: Preserve draft placeholder session & VM so user can tap retry arrow to restore & resend.
+                        // Preserve draft placeholder session & VM so user can tap retry arrow to restore & resend.
                         creatingSessionTasks[placeholderId]?.cancel()
                         creatingSessionTasks.removeValue(forKey: placeholderId)
                         pendingNewSessionCwd = nil
@@ -828,7 +828,7 @@ extension ServerViewModel {
                 return
             }
 
-            // Handle session re-materialization if needed via session/load (TD-4 isolated read-only snapshot)
+            // Handle session re-materialization if needed via session/load (isolated read-only snapshot)
             if canLoadSession(),
                !pendingLocalSessions.contains(targetSessionId),
                !connectionManager.isSessionMaterialized(targetSessionId) {

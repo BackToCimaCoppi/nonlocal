@@ -4,7 +4,7 @@ import Photos
 import ACPClient
 import ACP
 
-// MARK: - Pure Formatting & Style Helpers (UX-2 / AC-12, AC-13, AC-14)
+// MARK: - Pure Formatting & Style Helpers
 
 enum ComposerModeTone: Equatable {
     case red
@@ -508,7 +508,7 @@ extension SessionDetailView {
         }
     }
 
-    // MARK: - Read-Only Fixed-Width 3-Cell Footer Status Bar (UX-2)
+    // MARK: - Read-Only Fixed-Width 3-Cell Footer Status Bar
 
     private var composerFooterStatusBar: some View {
         let modelText = footerModelName
@@ -708,7 +708,7 @@ extension SessionDetailView {
         }
     }
 
-    // MARK: - Photo Loading (Background ImageIO Downscale — TD-7)
+    // MARK: - Photo Loading (Background ImageIO Downscale)
 
     private func loadSelectedPhotos(_ items: [PhotosPickerItem]) async {
         for item in items {

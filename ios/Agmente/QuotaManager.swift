@@ -3,7 +3,7 @@ import SwiftUI
 import ACPClient
 
 /// Owns per-server quota snapshots, persistence, push ingestion for all online servers,
-/// and foreground 3-minute polling exclusively for the selected server (DEC-27 / DEC-28 / SD-2.4).
+/// and foreground 3-minute polling exclusively for the selected server.
 @MainActor
 final class QuotaManager {
     private let store: QuotaUsageStore
@@ -85,7 +85,7 @@ final class QuotaManager {
         return snapshotByServer[serverId]
     }
 
-    /// Single-server card always renders the unified Antigravity ACP quota card (SD-1.9).
+    /// Single-server card always renders the unified Antigravity ACP quota card.
     func shouldShowQuotaCard(for serverId: UUID?) -> Bool {
         serverId != nil
     }
@@ -95,14 +95,14 @@ final class QuotaManager {
         refreshTask = nil
     }
 
-    /// Called whenever `selectedServerId` changes: cancels old timer and refreshes/schedules for the new server by TTL (DEC-27).
+    /// Called whenever `selectedServerId` changes: cancels old timer and refreshes/schedules for the new server by TTL.
     func handleServerSelected(_ serverId: UUID?, service: ACPService?) {
         cancelRefreshTimer()
         guard let serverId, let service, isAppInForeground else { return }
         triggerRefreshIfNeeded(for: serverId, service: service, force: false)
     }
 
-    /// Called on 3-state ScenePhase transitions (DEC-27).
+    /// Called on 3-state ScenePhase transitions.
     func handleScenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .inactive, .background:
@@ -126,7 +126,7 @@ final class QuotaManager {
     }
 
     /// Triggers an on-demand fetch or schedules the next 3-minute foreground timer for `serverId`.
-    /// Timers run exclusively for the currently selected server (DEC-27).
+    /// Timers run exclusively for the currently selected server.
     func triggerRefreshIfNeeded(for serverId: UUID, service: ACPService, force: Bool = false) {
         guard selectedServerIdProvider() == serverId,
               serviceProvider(serverId) === service else {
@@ -156,7 +156,7 @@ final class QuotaManager {
     }
 
     /// Performs a single sync-gated warm-fetch for a background (non-selected) server
-    /// when it lacks a fresh error-free snapshot. Never starts a background polling timer (TD-3).
+    /// when it lacks a fresh error-free snapshot. Never starts a background polling timer.
     /// When invoked for the currently selected server, delegates to `triggerRefreshIfNeeded`.
     func warmFetchIfNeeded(for serverId: UUID, service: ACPService) {
         if selectedServerIdProvider() == serverId {
@@ -185,7 +185,7 @@ final class QuotaManager {
         }
     }
 
-    /// Executes `nonlocal/usage` RPC. On ANY error (including -32601, timeout, disconnect), preserves cached snapshot (DEC-28).
+    /// Executes `nonlocal/usage` RPC. On ANY error (including -32601, timeout, disconnect), preserves cached snapshot.
     func performFetch(for serverId: UUID, service: ACPService) async {
         defer {
             isFetchInFlightByServer.remove(serverId)
@@ -227,8 +227,8 @@ final class QuotaManager {
                 scheduleNextRefresh(for: serverId, service: service, delayOverride: delayOverride)
             }
         } catch {
-            // DEC-28: Never clear cached snapshot or set `.unsupported` on any error (including -32601).
-            // TD-3: Preserve existing snapshot & persistence; schedule full-TTL (180s) backoff ONLY if still
+            // Never clear cached snapshot or set `.unsupported` on any error (including -32601).
+            // Preserve existing snapshot & persistence; schedule full-TTL (180s) backoff ONLY if still
             // foreground, selected, and bound to a live service (zero zombie timers on real disconnect).
             guard !Task.isCancelled else { return }
             if isAppInForeground,
@@ -240,7 +240,7 @@ final class QuotaManager {
         }
     }
 
-    /// Accepts `nonlocal/usage_updated` pushes for ALL online servers, validating exact service binding & endpoint signature (DEC-27).
+    /// Accepts `nonlocal/usage_updated` pushes for ALL online servers, validating exact service binding & endpoint signature.
     func handleUsageUpdated(_ incoming: NonlocalUsageResult, from sourceService: ACPService?) {
         guard let sourceService else { return }
         let objId = ObjectIdentifier(sourceService)

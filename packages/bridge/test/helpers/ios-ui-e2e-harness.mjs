@@ -432,7 +432,7 @@ async function runAcpStdioWorker() {
           configOptions: rec.configOptions,
         },
       });
-      // Emit available_commands_update shortly after session/new (do NOT emit usage_update yet for AC-54).
+      // Emit available_commands_update shortly after session/new (do NOT emit usage_update yet).
       setTimeout(() => {
         emitSessionUpdate(rec.sessionId, {
           sessionUpdate: 'available_commands_update',
@@ -551,7 +551,7 @@ async function runAcpStdioWorker() {
       const rec = sid ? sessions.get(sid) : null;
       const promptText = extractPromptText(msg.params);
 
-      // Mode: inject-send-failure -> return JSON-RPC error while keeping WS online (AC-59)
+      // Mode: inject-send-failure -> return JSON-RPC error while keeping WS online
       if (promptMode === 'inject-send-failure') {
         sendJson({
           jsonrpc: '2.0',
@@ -569,7 +569,7 @@ async function runAcpStdioWorker() {
         rec.updatedAt = new Date().toISOString();
       }
 
-      // Mode: streaming-mermaid -> multi-screen prose + Mermaid + tail, hold turn active (AC-57 / AC-58)
+      // Mode: streaming-mermaid -> multi-screen prose + Mermaid + tail, hold turn active
       if (promptMode === 'streaming-mermaid') {
         const fullInitial = buildMultiScreenMermaidReply();
         emitSessionUpdate(sid, {

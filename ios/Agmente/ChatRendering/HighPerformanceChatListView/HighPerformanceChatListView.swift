@@ -204,7 +204,7 @@ final class HighPerformanceChatListView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    // MARK: - Pure Window & Scroll Helpers (TD-1 / UX-1 / UX-3)
+    // MARK: - Pure Window & Scroll Helpers
 
     static func initialWindowStartIndex(
         for entries: [ChatEntry],
@@ -284,7 +284,7 @@ final class HighPerformanceChatListView: UIView {
     }
 
     /// Resolves the complete raw Markdown text for an AI `ChatMessage` across all `.message` segments,
-    /// preserving original ```mermaid fences while excluding hidden thoughts and tool calls (AC-15).
+    /// preserving original ```mermaid fences while excluding hidden thoughts and tool calls.
     static func fullAssistantMarkdown(for message: ChatMessage) -> String {
         if !message.segments.isEmpty {
             let parts = message.segments.compactMap { segment -> String? in
@@ -473,7 +473,7 @@ final class HighPerformanceChatListView: UIView {
         return prewarmedCount
     }
 
-    // MARK: - Top Window Progressive Expansion (TD-1)
+    // MARK: - Top Window Progressive Expansion
 
     private func maybeTriggerTopWindowExpansionIfNeeded() {
         guard !isAutoScrollingToBottom,
@@ -529,7 +529,7 @@ final class HighPerformanceChatListView: UIView {
         }
     }
 
-    // MARK: - Scrolling & UX-1 Last Prompt Jump
+    // MARK: - Scrolling & Last Prompt Jump
 
     func scrollToBottom(animated: Bool = true) {
         let target = listView.maximumContentOffset
@@ -929,7 +929,7 @@ extension HighPerformanceChatListView: ListViewAdapter {
         }
 
         if entry.kind == .assistantMermaid {
-            // Never store placeholder 160pt in ChatHeightCache.shared (AC-603);
+            // Never store placeholder 160pt in ChatHeightCache.shared;
             // dynamically measure from MermaidRenderer.shared cached outcome & appearance.
             let isDark = (traitCollection.userInterfaceStyle == .dark)
             let outcome = MermaidRenderer.shared.cachedOutcome(source: entry.text, isDark: isDark)

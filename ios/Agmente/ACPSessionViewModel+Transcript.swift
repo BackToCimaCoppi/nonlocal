@@ -683,7 +683,7 @@ extension ACPSessionViewModel {
            let index = messages.firstIndex(where: { $0.id == streamingId && $0.role == .assistant }) {
             // If a newer confirmed (non-failed) user prompt exists after the current streaming
             // assistant row, this pointer is stale. Skip trailing failed user bubbles so an
-            // active prior turn continues appending to its original assistant bubble (TD-9 / DEC-11).
+            // active prior turn continues appending to its original assistant bubble.
             let failedIds = failedDeliveryMessageIds
             if let lastUserIndex = messages.lastIndex(where: { $0.role == .user && !failedIds.contains($0.id) }),
                lastUserIndex > index {

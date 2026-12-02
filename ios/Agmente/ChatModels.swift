@@ -17,7 +17,7 @@ struct ChatMessage: Identifiable, Equatable {
     var images: [ChatImageData]
     var isError: Bool
     /// Structured indicator that this user message carried image attachment(s), persisted
-    /// via `StoredMessageInfo.segmentsData` with zero Core Data schema change (TD-8).
+    /// via `StoredMessageInfo.segmentsData` with zero Core Data schema change.
     var hasImagePlaceholder: Bool
 
     init(
@@ -83,7 +83,7 @@ struct ChatMessage: Identifiable, Equatable {
 }
 
 /// Codable metadata payload persisted inside `StoredMessageInfo.segmentsData` for user messages
-/// without altering Core Data v3 Schema (TD-8).
+/// without altering Core Data v3 Schema.
 private struct StoredUserMessageMetadata: Codable {
     let hasImagePlaceholder: Bool
 }

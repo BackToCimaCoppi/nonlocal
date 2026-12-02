@@ -183,7 +183,7 @@ test('AC-43 & AC-44: usage TTL SWR, single-flight concurrency, ANSI/auth/timeout
   }
 });
 
-test('V5 TD-3 AC-51: isUsageSnapshotFresh treats unexpired snapshot with lastError as non-fresh while honoring 300ms usageCooldownMs', async () => {
+test('isUsageSnapshotFresh treats unexpired snapshot with lastError as non-fresh while honoring 300ms usageCooldownMs', async () => {
   const root = makeTempDir('nonlocal-usage-ac51-');
   chmodSync(FAKE_AGY, 0o755);
   const token = createTestToken(64);

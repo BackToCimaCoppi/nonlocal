@@ -3,7 +3,7 @@ import ACP
 import ACPClient
 
 /// Exclusively owns per-server `nonlocal/sync` lifecycle tasks, generations,
-/// 4-way event buffering, `nonlocalSeq` deduplication, and protocol-incompatibility gating (SD-1.2 / SD-2.4).
+/// 4-way event buffering, `nonlocalSeq` deduplication, and protocol-incompatibility gating.
 @MainActor
 final class BridgeSyncCoordinator {
     struct SlotSyncState {
@@ -215,7 +215,7 @@ final class BridgeSyncCoordinator {
                 return
             }
 
-            // Strict gate (SD-1.2 / SD-2.4 / SC-AC-026): parseSyncResult == nil (empty {} or empty/whitespace instanceId)
+            // Strict gate: parseSyncResult == nil (empty {} or empty/whitespace instanceId)
             // MUST drop all 4 buffers, NEVER call markNonlocalSyncCompleted(), release 0 business RPCs, and lock slot!
             guard let syncResult = result else {
                 dropBuffersAndLockIncompatible(
@@ -350,7 +350,7 @@ final class BridgeSyncCoordinator {
 
             if let progress = appliedTurnProgress[serverId]?[updateSessionId] {
                 if let turnId = validTurnId, turnId != progress.turnId {
-                    // TD-10: Turn switch immediately overwrites progress to new (turnId, incomingSeq).
+                    // Turn switch immediately overwrites progress to new (turnId, incomingSeq).
                     appliedTurnProgress[serverId, default: [:]][updateSessionId] = (
                         turnId: turnId,
                         lastSeq: incomingSeq
@@ -365,7 +365,7 @@ final class BridgeSyncCoordinator {
                     )
                 }
             } else if let turnId = validTurnId {
-                // TD-10: Initialize progress on the very first live event carrying valid (turnId, seq).
+                // Initialize progress on the very first live event carrying valid (turnId, seq).
                 appliedTurnProgress[serverId, default: [:]][updateSessionId] = (
                     turnId: turnId,
                     lastSeq: incomingSeq
@@ -525,7 +525,7 @@ final class BridgeSyncCoordinator {
             let isUndeliveredPending = (pendingClientId != nil && snap.latestTurn?.clientTurnId != pendingClientId)
             var effectivePendingClientId = pendingClientId
             if isUndeliveredPending {
-                // TD-9: Clear undelivered pendingClientId and do NOT early-continue;
+                // Clear undelivered pendingClientId and do NOT early-continue;
                 // detach the pending prompt snapshot so latestTurn recovery proceeds cleanly across all 5 branches.
                 pendingClientTurnIds[serverId]?.removeValue(forKey: snap.sessionId)
                 effectivePendingClientId = nil
@@ -545,7 +545,7 @@ final class BridgeSyncCoordinator {
                 vm.loadChatState(serverId: serverId, sessionId: snap.sessionId, canLoadFromStorage: true)
             }
 
-            // TD-9: Atomically snapshot & detach undelivered prompt BEFORE converging latestTurn.
+            // Atomically snapshot & detach undelivered prompt BEFORE converging latestTurn.
             let detachedUndelivered: DetachedPendingDeliverySnapshot? = isUndeliveredPending
                 ? vm.detachPendingPromptDeliverySnapshot()
                 : nil
@@ -607,7 +607,7 @@ final class BridgeSyncCoordinator {
             let prevProgress = appliedTurnProgress[serverId]?[snap.sessionId]
             let knownSeq = (prevProgress?.turnId == turn.turnId) ? prevProgress!.lastSeq : 0
 
-            // TD-6: Compute quiet-elapsed convergence & absolute deadline BEFORE the finalized fast-path guard.
+            // Compute quiet-elapsed convergence & absolute deadline BEFORE the finalized fast-path guard.
             let activeToolSeconds = vm.passiveActiveToolSeconds
             let rawHasUnresolvedToolCalls = (turn.hasUnresolvedToolCalls == true)
             let effectiveHasUnresolvedToolCalls: Bool
@@ -654,7 +654,7 @@ final class BridgeSyncCoordinator {
                 continue
             }
 
-            // TD-9: If detaching an undelivered prompt left a partially received prior assistant
+            // If detaching an undelivered prompt left a partially received prior assistant
             // message non-streaming, re-bind streaming to it before deduplicating & applying deltas
             // so the remaining chunks append onto A1 instead of creating a duplicate bubble.
             if detachedUndelivered != nil,
@@ -819,7 +819,7 @@ final class BridgeSyncCoordinator {
             || lastMsg.segments.contains { $0.kind == .message && $0.text == chunkText }
     }
 
-    /// TD-10: Prefix deduplication fallback when `knownSeq == 0`.
+    /// Prefix deduplication fallback when `knownSeq == 0`.
     /// Skips non-text events (`agent_thought_chunk`, `usage_update`, `tool_call`, `tool_call_update`, `plan`, etc.)
     /// instead of breaking early, matching accumulated `agent_message_chunk` text against `existingMessageText`
     /// while preserving all non-text events and incremental text occurring AFTER the covered prefix.

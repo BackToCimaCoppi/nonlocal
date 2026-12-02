@@ -425,7 +425,7 @@ test('AC-41 & AC-42: 3-tier title priority, TitleSummaryService single-claim con
   }
 });
 
-test('V5 TD-5 AC-52: zh/en/auto anti-reply system prompts, explicit <user_prompt> boundary wrapping, and closing-tag injection escaping', async () => {
+test('zh/en/auto anti-reply title system prompts, explicit <user_prompt> boundary wrapping, and closing-tag injection escaping', async () => {
   const mockAi = await startMockOpenAiServer();
   try {
     mockAi.setBehavior({ mode: 'ok', title: '模型身份咨询', delayMs: 0 });
@@ -491,7 +491,7 @@ test('V5 TD-5 AC-52: zh/en/auto anti-reply system prompts, explicit <user_prompt
   }
 });
 
-test('V5 TD-5 AC-53: >3000B multibyte prompt with repeated </user_prompt> stays <=2048 UTF-8 bytes with valid UTF-8 and intact closing tag, plus HTTP 500 silent degradation', async () => {
+test('>3000B multibyte prompt with repeated </user_prompt> stays <=2048 UTF-8 bytes with valid UTF-8 and intact closing tag, plus HTTP 500 silent degradation', async () => {
   const mockAi = await startMockOpenAiServer();
   try {
     mockAi.setBehavior({ mode: 'ok', title: '长日志分析', delayMs: 0 });

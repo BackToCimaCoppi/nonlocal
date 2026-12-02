@@ -52,7 +52,7 @@ final class MarkdownRowView: BaseRowView, UIContextMenuInteractionDelegate {
             accessibilityIdentifier = "acp-markdown-row"
             accessibilityLabel = accessibleText
         }
-        // Always update linkHandler and context-menu state BEFORE renderedToken early return to prevent stale closures on reuse (AC-505 / AC-17).
+        // Always update linkHandler and context-menu state BEFORE renderedToken early return to prevent stale closures on reuse.
         self.copyableText = copyableText ?? accessibleText ?? ""
         self.copyTextProvider = copyTextProvider
         self.onCopyFullText = onCopyFullText
@@ -112,7 +112,7 @@ final class MarkdownRowView: BaseRowView, UIContextMenuInteractionDelegate {
         }
     }
 
-    /// Exposed for unit testing linkHandler & context menu reuse safety (AC-505 / AC-16 / AC-17).
+    /// Exposed for unit testing linkHandler & context menu reuse safety.
     var markdownViewForTesting: MarkdownTextView {
         markdownView
     }
@@ -206,7 +206,7 @@ final class ThoughtRowView: BaseRowView {
         let wasExpanded = self.isExpanded
         self.onToggle = onToggle
         self.isExpanded = isExpanded
-        // Always update linkHandler BEFORE renderedToken early return (AC-505).
+        // Always update linkHandler BEFORE renderedToken early return.
         if let onOpenLink {
             markdownView.linkHandler = { payload, _, _ in
                 switch payload {
@@ -272,7 +272,7 @@ final class ThoughtRowView: BaseRowView {
         markdownView.linkHandler = nil
     }
 
-    /// Exposed for unit testing linkHandler reuse safety (AC-505).
+    /// Exposed for unit testing linkHandler reuse safety.
     var markdownViewForTesting: MarkdownTextView {
         markdownView
     }

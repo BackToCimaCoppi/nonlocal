@@ -3,7 +3,7 @@ import ACPClient
 import ACP
 import UIKit
 
-/// Pure in-memory delegate protocol for session cache operations (SD-2.4).
+/// Pure in-memory delegate protocol for session cache operations.
 /// Strictly decoupled from Core Data persistence (`ACPSessionStorageDelegate`).
 @MainActor
 protocol ACPSessionCacheDelegate: AnyObject {
@@ -18,7 +18,7 @@ protocol ACPSessionCacheDelegate: AnyObject {
     func getLastMessagePreview(for serverId: UUID, sessionId: String) -> String?
 }
 
-/// Persistent Core Data storage delegate owned by `ServerViewModel` (SD-2.4).
+/// Persistent Core Data storage delegate owned by `ServerViewModel`.
 @MainActor
 protocol ACPSessionStorageDelegate: AnyObject {
     func loadChatFromStorage(sessionId: String, serverId: UUID) -> [ChatMessage]
@@ -155,13 +155,13 @@ final class ACPSessionViewModel: ObservableObject {
     @Published var plan: [ACPPlanEntry] = []
     /// Single-line real-time activity indicator shown in the trailing spinner bubble for ACP sessions.
     @Published var liveActivityStatus: String?
-    /// Dedicated UI error message channel for pre-send 12 MB payload rejections (TD-7, never injected into chatMessages).
+    /// Dedicated UI error message channel for pre-send 12 MB payload rejections (never injected into chatMessages).
     @Published var payloadSizeErrorMessage: String?
     private(set) var pendingPromptDelivery: PendingPromptDelivery?
     @Published private(set) var failedDeliveriesByMessageId: [UUID: FailedPromptDelivery] = [:]
     var nextFailedDeliveryOrder: UInt64 = 0
 
-    /// Pre-send auto `session/load` isolation guard (TD-4).
+    /// Pre-send auto `session/load` isolation guard.
     private(set) var isPreSendHistoryReplayActive: Bool = false
     var pendingPreSendLoadCompletionsToIgnore: Int = 0
 
@@ -337,7 +337,7 @@ final class ACPSessionViewModel: ObservableObject {
         return true
     }
 
-    /// Processes raw image `Data` off the main thread via ImageIO before attaching on `@MainActor` (TD-7).
+    /// Processes raw image `Data` off the main thread via ImageIO before attaching on `@MainActor`.
     @discardableResult
     func addImageAttachment(from data: Data) async -> Bool {
         guard canAttachMoreImages else {
@@ -727,7 +727,7 @@ final class ACPSessionViewModel: ObservableObject {
     }
 
     /// Atomically removes a failed prompt bubble and its associated error bubble from memory,
-    /// replay buffer, and Core Data (`allowEmpty: true` so deleting the last message never resurrects it; TD-8).
+    /// replay buffer, and Core Data (`allowEmpty: true` so deleting the last message never resurrects it).
     func dismissFailedDelivery(for userMessageId: UUID) {
         guard let record = failedDeliveriesByMessageId.removeValue(forKey: userMessageId) else {
             return
@@ -745,7 +745,7 @@ final class ACPSessionViewModel: ObservableObject {
     }
 
     /// Atomically snapshots and temporarily detaches an undelivered pending prompt context
-    /// before `nonlocal/sync` converges `latestTurn` (TD-9).
+    /// before `nonlocal/sync` converges `latestTurn`.
     func detachPendingPromptDeliverySnapshot() -> DetachedPendingDeliverySnapshot? {
         guard let pending = pendingPromptDelivery else { return nil }
         pendingPromptDelivery = nil
@@ -783,7 +783,7 @@ final class ACPSessionViewModel: ObservableObject {
 
     /// Re-attaches a detached undelivered prompt snapshot as a failed delivery at the tail.
     /// When `preserveActiveStreaming` is true (`.active` prior turn or pending permissions),
-    /// keeps the existing streaming bubble and permission cards completely intact (TD-9 / DEC-11).
+    /// keeps the existing streaming bubble and permission cards completely intact.
     func commitDetachedFailedPromptDelivery(
         _ snapshot: DetachedPendingDeliverySnapshot,
         errorMessage: String,
@@ -826,7 +826,7 @@ final class ACPSessionViewModel: ObservableObject {
         saveChatState(persistToStorage: true)
     }
 
-    // MARK: - Pre-Send Auto session/load Isolation (TD-4)
+    // MARK: - Pre-Send Auto session/load Isolation
 
     /// Takes a read-only snapshot of the pending prompt & streaming placeholder without removing them
     /// from visible `chatMessages`, activates the pre-send replay guard to block `.sessionLoadCompleted`,
@@ -846,7 +846,7 @@ final class ACPSessionViewModel: ObservableObject {
     }
 
     /// Commits clean replayed server history + in-place historical failed deliveries + unconditional tail
-    /// append of the pre-send snapshot in a single UI & Core Data update (TD-4).
+    /// append of the pre-send snapshot in a single UI & Core Data update.
     func finishPreSendHistoryReplay(snapshot: PreSendReplaySnapshot) {
         isPreSendHistoryReplayActive = false
         let trailing = [snapshot.pendingUserMessage, snapshot.pendingStreamingMessage].compactMap { $0 }
@@ -862,7 +862,7 @@ final class ACPSessionViewModel: ObservableObject {
     }
 
     /// Aborts a failed pre-send `session/load` without touching visible `chatMessages`, restoring the
-    /// pending streaming ID so `failPendingTurn` cleanly tears down the empty placeholder (TD-4).
+    /// pending streaming ID so `failPendingTurn` cleanly tears down the empty placeholder.
     func abortPreSendHistoryReplay(snapshot: PreSendReplaySnapshot) {
         isPreSendHistoryReplayActive = false
         pendingPreSendLoadCompletionsToIgnore = 0

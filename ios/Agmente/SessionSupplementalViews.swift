@@ -489,7 +489,7 @@ struct PixelBot: View {
     }
 }
 
-// MARK: - Native Read-Only Text Selection Sheet (UX-3)
+// MARK: - Native Read-Only Text Selection Sheet
 
 #if canImport(UIKit)
 import UIKit
