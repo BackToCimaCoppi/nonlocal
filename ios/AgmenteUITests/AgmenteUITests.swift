@@ -126,15 +126,14 @@ final class AgmenteUITests: XCTestCase {
         try postControl(to: config.controlURL, path: "/set-short-model-and-empty-thought")
         let switchedToShortModel = waitForCondition(timeout: 10) {
             let modelText = self.combinedAccessibilityText(of: modelPicker)
-            let thoughtEmpty = !thoughtPicker.exists
-                || (footerThought.value as? String) == "—"
-                || self.combinedAccessibilityText(of: footerThought).contains("—")
-            return modelText.contains("GPT-5") && thoughtEmpty
+            let thoughtValue = (footerThought.value as? String) ?? ""
+            return modelText.contains("GPT-5") && thoughtValue == "—"
         }
         XCTAssertTrue(
             switchedToShortModel,
-            "AC-55: Expected model to switch to GPT-5 and thought to empty state, model='\(combinedAccessibilityText(of: modelPicker))', thought='\(combinedAccessibilityText(of: footerThought))'"
+            "AC-55: Expected model to switch to GPT-5 and acp-footer-thought.value to become '—', model='\(combinedAccessibilityText(of: modelPicker))', thoughtValue='\(String(describing: footerThought.value))'"
         )
+        XCTAssertEqual(footerThought.value as? String, "—", "AC-55: acp-footer-thought.value must strictly be '—' when thought option is absent")
         assertZeroHorizontalDrift(
             current: footerThought.frame,
             baseline: baselineThoughtFrame,
@@ -160,12 +159,12 @@ final class AgmenteUITests: XCTestCase {
         XCTAssertFalse(usageValue.contains("$"), "AC-56: acp-usage-badge.value must not contain currency symbol, got '\(usageValue)'")
 
         let usageLabel = usageBadge.label
-        let hasTokenInfo = (usageLabel.contains("42000") || usageLabel.contains("42,000") || usageLabel.contains("42"))
+        let hasTokenInfo = (usageLabel.contains("42000") || usageLabel.contains("42,000"))
             && (usageLabel.contains("100000") || usageLabel.contains("100,000"))
         let hasCostInfo = usageLabel.contains("$0.0012") || usageLabel.contains("0.0012")
         XCTAssertTrue(
             hasTokenInfo && hasCostInfo,
-            "AC-56: Expected acp-usage-badge.label to retain token counts and $0.0012 cost, got '\(usageLabel)'"
+            "AC-56: Expected acp-usage-badge.label to retain 42000/100000 token counts and $0.0012 cost, got '\(usageLabel)'"
         )
 
         assertZeroHorizontalDrift(
@@ -498,6 +497,7 @@ final class AgmenteUITests: XCTestCase {
                 && text.contains("```mermaid")
                 && text.contains("A[Start] --> B[End]")
                 && text.contains("MERMAID_TAIL_MARKER")
+                && text.contains("STREAM_EXTRA_3")
         }
         XCTAssertTrue(
             clipboardHasWholeReply,

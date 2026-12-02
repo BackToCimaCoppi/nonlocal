@@ -3259,9 +3259,15 @@ final class SessionIsolationTests: XCTestCase {
         )
         h.appVM.syncCoordinator.processLiveChatUpdate(lateUsage, serverId: h.serverId)
 
-        // Wait until settled and verify it did NOT reset back to a fresh 300ms (which would finish >= 390ms)
+        // Wait until settled and verify exact two-sided window around original absolute deadline (+0.20s):
+        // neither prematurely killed on late usage_update (~0.10-0.15s) nor reset back to fresh 300ms (>=0.39s).
         try await waitUntil(timeout: 1.0) { !vm.isStreaming }
         let settledElapsed = Date().timeIntervalSince(syncStart)
+        XCTAssertGreaterThanOrEqual(
+            settledElapsed,
+            0.17,
+            "AC-41 post-injection lower bound: late usage_update must NOT prematurely settle before original deadline (settled in \(settledElapsed)s)"
+        )
         XCTAssertLessThan(
             settledElapsed,
             0.35,

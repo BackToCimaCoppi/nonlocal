@@ -1751,6 +1751,17 @@ final class ACPSessionViewModelTests: XCTestCase {
         let reloaded1 = serverVM.loadChatFromStorage(sessionId: s1)
         XCTAssertEqual(reloaded1.map(\.content), ["U1", "A1"], "AC-28 case 1: Core Data cold reload must contain only [U1, A1]")
 
+        // Case 1b: Active history replay buffer must also remove dismissed failed user + error messages so finishHistoryReplay cannot resurrect them
+        let uFailReplay = vm1.addUserMessage(content: "U_fail_replay", images: [])
+        vm1.recordPendingPromptDelivery(userMessageId: uFailReplay, promptText: "U_fail_replay", images: [], clientTurnId: nil)
+        let eFailReplay = vm1.addSystemErrorMessage("ErrReplay")
+        vm1.markPendingPromptDeliveryFailed(errorMessageId: eFailReplay)
+        vm1.beginHistoryReplay(preserveExistingMessages: true)
+        vm1.dismissFailedDelivery(for: uFailReplay)
+        vm1.finishHistoryReplay(clearRemainingStreaming: true)
+        XCTAssertNil(vm1.failedDeliveriesByMessageId[uFailReplay])
+        XCTAssertEqual(vm1.chatMessages.map(\.content), ["U1", "A1"], "AC-28 replayBufferMessages must synchronously remove dismissed failed user & error bubbles")
+
         // Case 2: Session with ONLY [U_fail, E_fail] -> dismiss persists allowEmpty: true -> 0 messages on cold reload
         let s2 = "sess-ac28-only-fail"
         serverVM.setActiveSession(s2)

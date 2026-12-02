@@ -850,7 +850,9 @@ final class QuotaUsageTests: XCTestCase {
                 "failedAt": .string("2026-11-19T12:09:50Z"),
             ])
             var resultObj: [String: ACP.Value] = [
-                "fetchedAt": .string("2026-11-19T12:00:00Z"),
+                // Branch 1 uses unexpired fetchedAt (30s ago < 180s TTL) so ONLY ageSeconds=200 triggers staleByAge.
+                // Branch 2 uses expired fetchedAt (600s ago >= 180s TTL) with ageSeconds omitted to trigger staleByFetchedAt.
+                "fetchedAt": .string(mode == "ageSeconds" ? "2026-11-19T12:09:30Z" : "2026-11-19T12:00:00Z"),
                 "ttlSeconds": .int(180),
                 "refreshing": .bool(false),
                 "lastError": errObj,
@@ -872,8 +874,8 @@ final class QuotaUsageTests: XCTestCase {
         model.addServer(name: "Mini", scheme: "ws", host: "127.0.0.1:18844", token: "tok", workingDirectory: "~")
         let serverId = try XCTUnwrap(model.selectedServerId)
 
-        let baseline = makeSampleUsage(fetchedAt: "2026-11-19T12:00:00Z", ageSeconds: 10, ttlSeconds: 180)
-        QuotaUsageStore(defaults: defaults).save(.init(hasConfirmedQuotaSupport: true, snapshot: baseline), for: serverId)
+        let freshBaseline = makeSampleUsage(fetchedAt: "2026-11-19T12:09:30Z", ageSeconds: 30, ttlSeconds: 180)
+        QuotaUsageStore(defaults: defaults).save(.init(hasConfirmedQuotaSupport: true, snapshot: freshBaseline), for: serverId)
         model.quotaManager.hydrate(for: model.servers)
 
         let service = ACPService(
@@ -886,20 +888,23 @@ final class QuotaUsageTests: XCTestCase {
         model.setServiceForTesting(service, for: serverId)
         model.bindService(service, to: serverId)
 
-        // Branch 1: stale via ageSeconds == 200 >= 180
+        // Branch 1: stale strictly via ageSeconds == 200 >= 180 (fetchedAt is only 30s old, NOT expired)
         mode = "ageSeconds"
         await model.performQuotaFetch(for: serverId, service: service)
         try await Task.sleep(nanoseconds: 30_000_000)
 
         let snap1 = try XCTUnwrap(model.quotaSnapshotByServer[serverId])
-        XCTAssertEqual(snap1.groups, baseline.groups, "AC-44 (age): must preserve existing groups")
-        XCTAssertEqual(snap1.fetchedAt, baseline.fetchedAt, "AC-44 (age): must preserve existing fetchedAt")
-        XCTAssertEqual(snap1.tier, baseline.tier, "AC-44 (age): must preserve existing tier")
+        XCTAssertEqual(snap1.groups, freshBaseline.groups, "AC-44 (age): must preserve existing groups")
+        XCTAssertEqual(snap1.fetchedAt, freshBaseline.fetchedAt, "AC-44 (age): must preserve existing fetchedAt")
+        XCTAssertEqual(snap1.tier, freshBaseline.tier, "AC-44 (age): must preserve existing tier")
         XCTAssertEqual(snap1.lastError?.code, "cooldown")
         XCTAssertEqual(model.connectionUsageStateByServer[serverId], .supported)
-        XCTAssertEqual(clock.sleepIntervals.last, 180.0, "AC-44 (age): stale error snapshot must back off full 180s, not 1.0s")
+        XCTAssertEqual(clock.sleepIntervals.last, 180.0, "AC-44 (age): staleByAge error snapshot must back off full 180s, not 1.0s")
 
-        // Branch 2: stale via expired fetchedAt (ageSeconds omitted)
+        // Branch 2: stale strictly via expired fetchedAt (600s old, ageSeconds omitted)
+        let baseline = makeSampleUsage(fetchedAt: "2026-11-19T12:00:00Z", ageSeconds: 10, ttlSeconds: 180)
+        QuotaUsageStore(defaults: defaults).save(.init(hasConfirmedQuotaSupport: true, snapshot: baseline), for: serverId)
+        model.quotaManager.hydrate(for: model.servers)
         mode = "fetchedAt"
         await model.performQuotaFetch(for: serverId, service: service)
         try await Task.sleep(nanoseconds: 30_000_000)
