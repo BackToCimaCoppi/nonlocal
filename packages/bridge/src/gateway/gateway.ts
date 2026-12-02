@@ -540,6 +540,7 @@ export class NonlocalGateway {
 
   private isUsageSnapshotFresh(snap: Record<string, unknown> | null, nowMs: number = Date.now()): boolean {
     if (!snap || typeof snap.fetchedAt !== 'string' || !snap.fetchedAt) return false;
+    if (Boolean(snap.lastError)) return false;
     const fetchedMs = Date.parse(snap.fetchedAt);
     if (!Number.isFinite(fetchedMs)) return false;
     if (fetchedMs > nowMs + DEFAULT_USAGE_CLOCK_SKEW_MS) return false;

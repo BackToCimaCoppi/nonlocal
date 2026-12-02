@@ -13,6 +13,19 @@ export const CONTENT_SESSION_UPDATE_TYPES = new Set([
   'tool_call_update',
 ]);
 const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled']);
+const IGNORED_INTERACTIVE_TOOL_NAMES = new Set(['ask_question']);
+const TOOL_CALL_NAME_FIELDS = ['title', 'name', 'toolName', 'kind'] as const;
+
+function isIgnoredInteractiveToolUpdate(update: Record<string, unknown> | undefined): boolean {
+  if (!update) return false;
+  for (const field of TOOL_CALL_NAME_FIELDS) {
+    const raw = update[field];
+    if (typeof raw === 'string' && IGNORED_INTERACTIVE_TOOL_NAMES.has(raw.trim().toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function idKey(id: unknown): string {
   return `${typeof id}:${String(id)}`;
@@ -107,6 +120,7 @@ interface InternalTurnState {
   eventBytes: number;
   pendingPermissions: PendingPermissionRecord[];
   unresolvedToolCallIds: Set<string>;
+  ignoredToolCallIds: Set<string>;
   hasUnresolvedToolCalls: boolean;
   stopReason?: string;
   error?: { code: number; message: string };
@@ -304,6 +318,7 @@ export class SessionSyncManager {
         eventBytes: 0,
         pendingPermissions: [],
         unresolvedToolCallIds: new Set<string>(),
+        ignoredToolCallIds: new Set<string>(),
         hasUnresolvedToolCalls: false,
         originConnId: connId,
       };
@@ -425,11 +440,19 @@ export class SessionSyncManager {
   }
 
   private trackToolCallState(turn: InternalTurnState, update: Record<string, unknown> | undefined): void {
-    const updateType = update?.sessionUpdate;
+    const updateType = update?.sessionUpdate ?? update?.type;
     if (updateType !== 'tool_call' && updateType !== 'tool_call_update') return;
     const toolCallId =
       typeof update?.toolCallId === 'string' && update.toolCallId.length > 0 ? update.toolCallId : null;
     if (!toolCallId) return;
+    if (isIgnoredInteractiveToolUpdate(update)) {
+      turn.ignoredToolCallIds.add(toolCallId);
+      turn.unresolvedToolCallIds.delete(toolCallId);
+      return;
+    }
+    if (turn.ignoredToolCallIds.has(toolCallId)) {
+      return;
+    }
     const status = typeof update?.status === 'string' ? update.status : '';
     if (TERMINAL_TOOL_STATUSES.has(status)) {
       turn.unresolvedToolCallIds.delete(toolCallId);

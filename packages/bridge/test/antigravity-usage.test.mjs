@@ -182,3 +182,120 @@ test('AC-43 & AC-44: usage TTL SWR, single-flight concurrency, ANSI/auth/timeout
     rmTempDir(root);
   }
 });
+
+test('V5 TD-3 AC-51: isUsageSnapshotFresh treats unexpired snapshot with lastError as non-fresh while honoring 300ms usageCooldownMs', async () => {
+  const root = makeTempDir('nonlocal-usage-ac51-');
+  chmodSync(FAKE_AGY, 0o755);
+  const token = createTestToken(64);
+  const countFile = join(root, 'usage-count-ac51.txt');
+
+  const cfg = createDefaultConfig(process.env, root);
+  cfg.state.dir = join(root, 'state');
+  cfg.state.logFile = join(root, 'state', 'bridge.log');
+  cfg.adapter.type = 'antigravity';
+  cfg.adapter.command = FAKE_AGY;
+  cfg.adapter.fallbackCwd = root;
+  cfg.adapter.antigravity.dataDirs = [join(root, 'agy-data')];
+  cfg.adapter.antigravity.usageTimeoutMs = 800;
+  cfg.adapter.antigravity.usageCooldownMs = 300;
+
+  const store = new StateStore({ stateDir: cfg.state.dir });
+  const logger = new SanitizedLogger({ logFile: cfg.state.logFile, redactSecrets: [token] });
+  const adapter = new AntigravityAdapter({ adapterConfig: cfg.adapter, syncConfig: cfg.sync, logger });
+  const gw = new NonlocalGateway({
+    config: cfg,
+    transport: new WsServerTransport({
+      host: '127.0.0.1',
+      port: 0,
+      allowNonLoopback: false,
+      expectedToken: token,
+      maxFrameBytes: cfg.server.maxFrameBytes,
+      pingIntervalMs: 25000,
+      pongTimeoutMs: 60000,
+      rateLimit: cfg.security.rateLimit,
+      getHealthState: () => ({ childAlive: adapter.isHealthy(), activeClient: true }),
+      logger,
+    }),
+    adapter,
+    store,
+    logger,
+  });
+
+  const prevMode = process.env.FAKE_AGY_USAGE_MODE;
+  const prevCount = process.env.FAKE_AGY_USAGE_COUNT_FILE;
+  const prevDelay = process.env.FAKE_AGY_USAGE_DELAY_MS;
+
+  try {
+    process.env.FAKE_AGY_USAGE_COUNT_FILE = countFile;
+    process.env.FAKE_AGY_USAGE_MODE = 'ok';
+    process.env.FAKE_AGY_USAGE_DELAY_MS = '20';
+
+    const { port } = await gw.start();
+    const c = await connectWs(`ws://127.0.0.1:${port}/acp`, token);
+
+    // Seed initial valid snapshot
+    c.sendJson({ jsonrpc: '2.0', id: 1, method: 'nonlocal/usage', params: {} });
+    await c.waitFor((m) => m.id === 1);
+    const seedUpd = await c.waitFor((m) => m.method === 'nonlocal/usage_updated');
+    assert.equal(seedUpd.params.lastError, undefined);
+    assert.equal(readFileSync(countFile, 'utf8').trim(), '1');
+
+    // Trigger a genuine failure to arm gateway usageLastFailureAt and persist lastError
+    const seedSnap = store.getUsageSnapshot();
+    store.saveUsageSnapshot({ ...seedSnap, fetchedAt: new Date(Date.now() - 200_000).toISOString() });
+    process.env.FAKE_AGY_USAGE_MODE = 'auth';
+    c.sendJson({ jsonrpc: '2.0', id: 2, method: 'nonlocal/usage', params: {} });
+    await c.waitFor((m) => m.id === 2);
+    const errUpd = await c.waitFor((m) => m.method === 'nonlocal/usage_updated' && m.params?.lastError?.code === 'auth_required');
+    assert.equal(errUpd.params.lastError.code, 'auth_required');
+    assert.equal(readFileSync(countFile, 'utf8').trim(), '2');
+
+    // Place fetchedAt well within DEFAULT_USAGE_TTL_SECONDS (180s) while keeping lastError
+    const erroredSnap = store.getUsageSnapshot();
+    store.saveUsageSnapshot({
+      ...erroredSnap,
+      fetchedAt: new Date(Date.now() - 10_000).toISOString(),
+    });
+
+    // (1) Within 300ms usageCooldownMs: must NOT re-invoke upstream probe, returns cached snapshot with lastError
+    c.sendJson({ jsonrpc: '2.0', id: 3, method: 'nonlocal/usage', params: {} });
+    const rCooldown = await c.waitFor((m) => m.id === 3);
+    assert.equal(rCooldown.result.refreshing, false);
+    assert.ok(rCooldown.result.ageSeconds < 180, 'cached snapshot must still be within 180s TTL');
+    assert.equal(rCooldown.result.lastError?.code, 'auth_required');
+    assert.equal(readFileSync(countFile, 'utf8').trim(), '2', 'cooldown must suppress upstream probe');
+
+    // (2) After >300ms cooldown expiry (still well within 180s TTL): must re-fetch because lastError makes snapshot non-fresh
+    await new Promise((r) => setTimeout(r, 340));
+    process.env.FAKE_AGY_USAGE_MODE = 'ok';
+    c.sendJson({ jsonrpc: '2.0', id: 4, method: 'nonlocal/usage', params: {} });
+    const rRefetch = await c.waitFor((m) => m.id === 4);
+    assert.equal(rRefetch.result.refreshing, true, 'isUsageSnapshotFresh must return false when lastError is present');
+
+    const recoveredUpd = await c.waitFor(
+      (m) => m.method === 'nonlocal/usage_updated' && m.params?.refreshing === false && !m.params?.lastError
+    );
+    assert.equal(recoveredUpd.params.lastError, undefined);
+    assert.equal(recoveredUpd.params.groups.length, 1);
+    assert.equal(readFileSync(countFile, 'utf8').trim(), '3', 'probe invocation count must increment by 1');
+
+    // (3) Regression: once lastError is cleared and within TTL, next request hits fresh cache with zero new probe
+    c.sendJson({ jsonrpc: '2.0', id: 5, method: 'nonlocal/usage', params: {} });
+    const rFreshAgain = await c.waitFor((m) => m.id === 5);
+    assert.equal(rFreshAgain.result.refreshing, false);
+    assert.equal(rFreshAgain.result.lastError, undefined);
+    assert.equal(readFileSync(countFile, 'utf8').trim(), '3');
+
+    c.close();
+    await c.waitForClose();
+  } finally {
+    if (prevMode === undefined) delete process.env.FAKE_AGY_USAGE_MODE;
+    else process.env.FAKE_AGY_USAGE_MODE = prevMode;
+    if (prevCount === undefined) delete process.env.FAKE_AGY_USAGE_COUNT_FILE;
+    else process.env.FAKE_AGY_USAGE_COUNT_FILE = prevCount;
+    if (prevDelay === undefined) delete process.env.FAKE_AGY_USAGE_DELAY_MS;
+    else process.env.FAKE_AGY_USAGE_DELAY_MS = prevDelay;
+    await gw.stop();
+    rmTempDir(root);
+  }
+});

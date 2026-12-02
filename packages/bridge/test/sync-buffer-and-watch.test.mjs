@@ -381,3 +381,357 @@ test('AC-30, AC-31, AC-66: buffer FIFO truncation, worker crash isolation, #4c w
   assert.equal(restoredSnap.materializedSessionIds.includes('s4d'), true);
   assert.equal(restoredSnap.staleSessionIds.includes('s4d'), false);
 });
+
+test('V5 TD-6 AC-49: ask_question exact case-insensitive exclusion across title/name/toolName/kind, ignoredToolCallIds re-entry guard, late removal, and nonlocal/sync omission semantics', async () => {
+  const cases = [
+    {
+      label: 'title exact lowercase',
+      initialUpdate: { sessionUpdate: 'tool_call', toolCallId: 'tc-ask-title', status: 'in_progress', title: 'ask_question' },
+      followUps: [{ sessionUpdate: 'tool_call_update', toolCallId: 'tc-ask-title', status: 'in_progress' }],
+      expectInitiallyUnresolved: false,
+    },
+    {
+      label: 'name exact uppercase',
+      initialUpdate: { sessionUpdate: 'tool_call', toolCallId: 'tc-ask-name', status: 'in_progress', name: 'ASK_QUESTION' },
+      followUps: [{ sessionUpdate: 'tool_call_update', toolCallId: 'tc-ask-name', status: 'in_progress' }],
+      expectInitiallyUnresolved: false,
+    },
+    {
+      label: 'toolName exact mixed-case',
+      initialUpdate: { sessionUpdate: 'tool_call', toolCallId: 'tc-ask-toolName', status: 'pending', toolName: 'Ask_Question' },
+      followUps: [{ sessionUpdate: 'tool_call_update', toolCallId: 'tc-ask-toolName', status: 'in_progress' }],
+      expectInitiallyUnresolved: false,
+    },
+    {
+      label: 'kind exact lowercase',
+      initialUpdate: { sessionUpdate: 'tool_call', toolCallId: 'tc-ask-kind', status: 'in_progress', kind: 'ask_question' },
+      followUps: [{ sessionUpdate: 'tool_call_update', toolCallId: 'tc-ask-kind', status: 'in_progress' }],
+      expectInitiallyUnresolved: false,
+    },
+    {
+      label: 'unnamed initial tool_call followed by late ask_question title update',
+      initialUpdate: { sessionUpdate: 'tool_call', toolCallId: 'tc-ask-late', status: 'in_progress' },
+      followUps: [
+        { sessionUpdate: 'tool_call_update', toolCallId: 'tc-ask-late', status: 'in_progress', title: 'ask_question' },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'tc-ask-late', status: 'in_progress' },
+      ],
+      expectInitiallyUnresolved: true,
+    },
+  ];
+
+  // 1. Unit assertions on SessionSyncManager across all 5 parameterized scenarios
+  for (let i = 0; i < cases.length; i++) {
+    const tc = cases[i];
+    const sid = `sess-ask-${i}`;
+    const reqId = `req-ask-${i}`;
+    const tcId = tc.initialUpdate.toolCallId;
+
+    const sync = new SessionSyncManager();
+    sync.markSessionMaterialized(sid, '/tmp');
+    sync.observeClientRequest(reqId, { method: 'session/prompt', params: { sessionId: sid } }, 1);
+
+    sync.observeUpstreamMessage({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: sid, update: tc.initialUpdate },
+    });
+
+    const internalTurn = sync['sessions'].get(sid).latestTurn;
+    if (tc.expectInitiallyUnresolved) {
+      assert.equal(internalTurn.unresolvedToolCallIds.has(tcId), true, `${tc.label}: unnamed initial tool_call starts unresolved`);
+    } else {
+      assert.equal(internalTurn.ignoredToolCallIds.has(tcId), true, `${tc.label}: immediately added to ignoredToolCallIds`);
+      assert.equal(internalTurn.unresolvedToolCallIds.has(tcId), false, `${tc.label}: not added to unresolvedToolCallIds`);
+    }
+
+    for (const upd of tc.followUps) {
+      sync.observeUpstreamMessage({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: sid, update: upd },
+      });
+    }
+
+    assert.equal(internalTurn.ignoredToolCallIds.has(tcId), true, `${tc.label}: remains in ignoredToolCallIds`);
+    assert.equal(internalTurn.unresolvedToolCallIds.has(tcId), false, `${tc.label}: must not re-enter unresolvedToolCallIds`);
+
+    const done = sync.observeUpstreamMessage({
+      jsonrpc: '2.0',
+      id: reqId,
+      result: { stopReason: 'end_turn' },
+    });
+    assert.equal(done.needsWatch, false, `${tc.label}: observeUpstreamMessage.needsWatch must be false`);
+    assert.equal(sync.isSessionWatched(sid), false, `${tc.label}: isSessionWatched must be false`);
+
+    const snap = sync.buildSyncSnapshot();
+    const sessSnap = snap.sessions.find((s) => s.sessionId === sid);
+    assert.equal(sessSnap.latestTurn.status, 'completed');
+    assert.equal(sessSnap.latestTurn.hasUnresolvedToolCalls, undefined, `${tc.label}: hasUnresolvedToolCalls must be omitted (undefined)`);
+    assert.equal('hasUnresolvedToolCalls' in sessSnap.latestTurn, false, `${tc.label}: hasUnresolvedToolCalls key must be omitted`);
+    assert.equal('needsWatch' in sessSnap.latestTurn, false, `${tc.label}: latestTurn must not contain needsWatch`);
+    assert.equal('needsWatch' in sessSnap, false, `${tc.label}: session snapshot must not contain needsWatch`);
+  }
+
+  // 2. End-to-end loopback NonlocalGateway nonlocal/sync verification across all 5 scenarios
+  const root = makeTempDir('nonlocal-sync-ac49-');
+  const token = createTestToken(64);
+  const cfg = createDefaultConfig(process.env, root);
+  cfg.state.dir = join(root, 'state');
+  cfg.state.logFile = join(root, 'state', 'bridge.log');
+
+  const store = new StateStore({ stateDir: cfg.state.dir });
+  const logger = new SanitizedLogger({ logFile: cfg.state.logFile, redactSecrets: [token] });
+  const adapter = new FakeTestAdapter({
+    onDispatch: async (req, self) => {
+      if (req.method === 'session/new') {
+        const sid = req.rawMessage.params.forcedId;
+        self.loadedSessions.add(sid);
+        self.host.onAdapterMessage({
+          kind: 'response',
+          connId: req.connId,
+          clientReqId: req.clientReqId,
+          method: req.method,
+          canonicalCwd: root,
+          message: { jsonrpc: '2.0', id: req.clientReqId, result: { sessionId: sid, cwd: root } },
+        });
+        return;
+      }
+      if (req.method === 'session/prompt') {
+        const idx = req.rawMessage.params.caseIndex;
+        const tc = cases[idx];
+        for (const update of [tc.initialUpdate, ...tc.followUps]) {
+          self.host.onAdapterMessage({
+            kind: 'notification',
+            sessionId: req.sessionId,
+            canonicalCwd: root,
+            message: { jsonrpc: '2.0', method: 'session/update', params: { sessionId: req.sessionId, update } },
+          });
+        }
+        self.host.onAdapterMessage({
+          kind: 'response',
+          connId: req.connId,
+          clientReqId: req.clientReqId,
+          method: req.method,
+          sessionId: req.sessionId,
+          canonicalCwd: root,
+          message: { jsonrpc: '2.0', id: req.clientReqId, result: { stopReason: 'end_turn' } },
+        });
+      }
+    },
+  });
+  const transport = new WsServerTransport({
+    host: '127.0.0.1',
+    port: 0,
+    allowNonLoopback: false,
+    expectedToken: token,
+    maxFrameBytes: cfg.server.maxFrameBytes,
+    pingIntervalMs: 25000,
+    pongTimeoutMs: 60000,
+    rateLimit: cfg.security.rateLimit,
+    getHealthState: () => ({ childAlive: adapter.isHealthy(), activeClient: true }),
+    logger,
+  });
+  const gateway = new NonlocalGateway({ config: cfg, transport, adapter, store, logger });
+
+  try {
+    const { port } = await gateway.start();
+    const c = await connectWs(`ws://127.0.0.1:${port}/acp`, token);
+    let rpcId = 1;
+    c.sendJson({ jsonrpc: '2.0', id: rpcId, method: 'nonlocal/sync', params: {} });
+    await c.waitFor((m) => m.id === rpcId);
+
+    for (let i = 0; i < cases.length; i++) {
+      const sid = `gw-ask-${i}`;
+      const newId = ++rpcId;
+      c.sendJson({ jsonrpc: '2.0', id: newId, method: 'session/new', params: { cwd: root, forcedId: sid } });
+      await c.waitFor((m) => m.id === newId);
+
+      const promptId = ++rpcId;
+      c.sendJson({
+        jsonrpc: '2.0',
+        id: promptId,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: 'ask me' }], caseIndex: i },
+      });
+      await c.waitFor((m) => m.id === promptId);
+    }
+
+    const syncId = ++rpcId;
+    c.sendJson({ jsonrpc: '2.0', id: syncId, method: 'nonlocal/sync', params: {} });
+    const syncRes = await c.waitFor((m) => m.id === syncId);
+
+    for (let i = 0; i < cases.length; i++) {
+      const sid = `gw-ask-${i}`;
+      const sessSnap = syncRes.result.sessions.find((s) => s.sessionId === sid);
+      assert.ok(sessSnap, `session ${sid} must exist in nonlocal/sync`);
+      assert.equal(sessSnap.latestTurn.status, 'completed');
+      assert.equal(sessSnap.latestTurn.hasUnresolvedToolCalls, undefined);
+      assert.equal('hasUnresolvedToolCalls' in sessSnap.latestTurn, false);
+      assert.equal('needsWatch' in sessSnap.latestTurn, false);
+      assert.equal(gateway.sync.isSessionWatched(sid), false);
+    }
+
+    c.close();
+    await c.waitForClose();
+  } finally {
+    await gateway.stop();
+    rmTempDir(root);
+  }
+});
+
+test('V5 TD-6 AC-50: ordinary background tool and ask_question_helper substring keep DEC-20/#4c 5m watch window and hasUnresolvedToolCalls:true', async () => {
+  const negativeCases = [
+    { sid: 'sess-normal-tool', tcId: 'tc-open', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-open', status: 'in_progress', title: 'run_command' } },
+    { sid: 'sess-substr-title', tcId: 'tc-sub-title', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-sub-title', status: 'in_progress', title: 'ask_question_helper' } },
+    { sid: 'sess-substr-name', tcId: 'tc-sub-name', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-sub-name', status: 'in_progress', name: 'ask_question_helper' } },
+    { sid: 'sess-substr-toolName', tcId: 'tc-sub-toolName', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-sub-toolName', status: 'in_progress', toolName: 'prefix_ask_question' } },
+    { sid: 'sess-substr-kind', tcId: 'tc-sub-kind', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-sub-kind', status: 'in_progress', kind: 'ask_question_helper' } },
+  ];
+
+  // 1. Unit verification including DEC-20/#4c default 5-minute watch window
+  for (let i = 0; i < negativeCases.length; i++) {
+    const nc = negativeCases[i];
+    const sync = new SessionSyncManager();
+    sync.markSessionMaterialized(nc.sid, '/tmp');
+    sync.observeClientRequest(`req-neg-${i}`, { method: 'session/prompt', params: { sessionId: nc.sid } }, 1);
+    sync.observeUpstreamMessage({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: nc.sid, update: nc.update },
+    });
+
+    const beforeDoneMs = Date.now();
+    const done = sync.observeUpstreamMessage({
+      jsonrpc: '2.0',
+      id: `req-neg-${i}`,
+      result: { stopReason: 'end_turn' },
+    });
+    const afterDoneMs = Date.now();
+
+    assert.equal(done.needsWatch, true, `${nc.sid}: must keep needsWatch === true`);
+    assert.equal(sync.isSessionWatched(nc.sid, afterDoneMs), true, `${nc.sid}: must remain watched`);
+    assert.equal(
+      sync.isSessionWatched(nc.sid, beforeDoneMs + 4 * 60 * 1000),
+      true,
+      `${nc.sid}: must remain watched inside DEC-20/#4c 5m window`
+    );
+    assert.equal(
+      sync.isSessionWatched(nc.sid, afterDoneMs + 5 * 60 * 1000 + 1000),
+      false,
+      `${nc.sid}: must converge after 5m watch window`
+    );
+
+    const internalTurn = sync['sessions'].get(nc.sid).latestTurn;
+    assert.equal(internalTurn.ignoredToolCallIds.has(nc.tcId), false);
+    assert.equal(internalTurn.unresolvedToolCallIds.has(nc.tcId), false, 'converged after 5m window check above');
+
+    // Re-check snapshot right after completion (before window expires)
+    const syncFresh = new SessionSyncManager();
+    syncFresh.markSessionMaterialized(nc.sid, '/tmp');
+    syncFresh.observeClientRequest(`req-neg-fresh-${i}`, { method: 'session/prompt', params: { sessionId: nc.sid } }, 1);
+    syncFresh.observeUpstreamMessage({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: nc.sid, update: nc.update },
+    });
+    syncFresh.observeUpstreamMessage({ jsonrpc: '2.0', id: `req-neg-fresh-${i}`, result: { stopReason: 'end_turn' } });
+    const snap = syncFresh.buildSyncSnapshot();
+    const sessSnap = snap.sessions.find((s) => s.sessionId === nc.sid);
+    assert.equal(sessSnap.latestTurn.hasUnresolvedToolCalls, true);
+    assert.equal(syncFresh['sessions'].get(nc.sid).latestTurn.unresolvedToolCallIds.has(nc.tcId), true);
+    assert.equal(syncFresh['sessions'].get(nc.sid).latestTurn.ignoredToolCallIds.has(nc.tcId), false);
+  }
+
+  // 2. End-to-end loopback NonlocalGateway nonlocal/sync verification for tc-open and ask_question_helper
+  const root = makeTempDir('nonlocal-sync-ac50-');
+  const token = createTestToken(64);
+  const cfg = createDefaultConfig(process.env, root);
+  cfg.state.dir = join(root, 'state');
+  cfg.state.logFile = join(root, 'state', 'bridge.log');
+
+  const store = new StateStore({ stateDir: cfg.state.dir });
+  const logger = new SanitizedLogger({ logFile: cfg.state.logFile, redactSecrets: [token] });
+  const adapter = new FakeTestAdapter({
+    onDispatch: async (req, self) => {
+      if (req.method === 'session/new') {
+        const sid = req.rawMessage.params.forcedId;
+        self.loadedSessions.add(sid);
+        self.host.onAdapterMessage({
+          kind: 'response',
+          connId: req.connId,
+          clientReqId: req.clientReqId,
+          method: req.method,
+          canonicalCwd: root,
+          message: { jsonrpc: '2.0', id: req.clientReqId, result: { sessionId: sid, cwd: root } },
+        });
+        return;
+      }
+      if (req.method === 'session/prompt') {
+        const update = req.rawMessage.params.toolUpdate;
+        self.host.onAdapterMessage({
+          kind: 'notification',
+          sessionId: req.sessionId,
+          canonicalCwd: root,
+          message: { jsonrpc: '2.0', method: 'session/update', params: { sessionId: req.sessionId, update } },
+        });
+        self.host.onAdapterMessage({
+          kind: 'response',
+          connId: req.connId,
+          clientReqId: req.clientReqId,
+          method: req.method,
+          sessionId: req.sessionId,
+          canonicalCwd: root,
+          message: { jsonrpc: '2.0', id: req.clientReqId, result: { stopReason: 'end_turn' } },
+        });
+      }
+    },
+  });
+  const transport = new WsServerTransport({
+    host: '127.0.0.1',
+    port: 0,
+    allowNonLoopback: false,
+    expectedToken: token,
+    maxFrameBytes: cfg.server.maxFrameBytes,
+    pingIntervalMs: 25000,
+    pongTimeoutMs: 60000,
+    rateLimit: cfg.security.rateLimit,
+    getHealthState: () => ({ childAlive: adapter.isHealthy(), activeClient: true }),
+    logger,
+  });
+  const gateway = new NonlocalGateway({ config: cfg, transport, adapter, store, logger });
+
+  try {
+    const { port } = await gateway.start();
+    const c = await connectWs(`ws://127.0.0.1:${port}/acp`, token);
+    c.sendJson({ jsonrpc: '2.0', id: 1, method: 'nonlocal/sync', params: {} });
+    await c.waitFor((m) => m.id === 1);
+
+    for (const [idx, nc] of negativeCases.slice(0, 2).entries()) {
+      const sid = `gw-${nc.sid}`;
+      c.sendJson({ jsonrpc: '2.0', id: 10 + idx, method: 'session/new', params: { cwd: root, forcedId: sid } });
+      await c.waitFor((m) => m.id === 10 + idx);
+      c.sendJson({
+        jsonrpc: '2.0',
+        id: 20 + idx,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: 'run' }], toolUpdate: nc.update },
+      });
+      await c.waitFor((m) => m.id === 20 + idx);
+    }
+
+    c.sendJson({ jsonrpc: '2.0', id: 30, method: 'nonlocal/sync', params: {} });
+    const syncRes = await c.waitFor((m) => m.id === 30);
+    for (const nc of negativeCases.slice(0, 2)) {
+      const sid = `gw-${nc.sid}`;
+      const sessSnap = syncRes.result.sessions.find((s) => s.sessionId === sid);
+      assert.equal(sessSnap.latestTurn.hasUnresolvedToolCalls, true);
+      assert.equal(gateway.sync.isSessionWatched(sid), true);
+    }
+
+    c.close();
+    await c.waitForClose();
+  } finally {
+    await gateway.stop();
+    rmTempDir(root);
+  }
+});
