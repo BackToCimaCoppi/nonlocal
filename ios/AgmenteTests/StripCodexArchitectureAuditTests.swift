@@ -424,13 +424,14 @@ final class StripCodexArchitectureAuditTests: XCTestCase {
         ])
         XCTAssertTrue(deadHits.isEmpty, "SC-AC-010 dead code hits:\n\(deadHits.joined(separator: "\n"))")
 
-        // 2. TD-2 cross-server global reads across the 6 views
+        // 2. TD-2 cross-server global reads across the 6 views (including SessionInfoSheet.swift)
         let viewFiles = [
             "Agmente/SessionDetailView.swift",
             "Agmente/SessionComposerView.swift",
             "Agmente/WorkingDirectoryPickerSheet.swift",
             "Agmente/HomeSessionListView.swift",
             "Agmente/NewSessionSheet.swift",
+            "Agmente/SessionInfoSheet.swift",
         ]
         let forbiddenViewRegexes: [(String, String)] = [
             ("model\\.selectedServerId", "model.selectedServerId"),
@@ -469,6 +470,14 @@ final class StripCodexArchitectureAuditTests: XCTestCase {
             if contentViewText.range(of: pattern, options: .regularExpression) != nil {
                 td2Hits.append("Agmente/ContentView.swift: forbidden TD-2 global read '\(label)'")
             }
+        }
+        // AC-48: SessionInfoSheet must enforce non-optional serverId: UUID and zero model.selectedServer / unscoped model.connectionState
+        let sessionInfoText = try String(contentsOf: iosRoot.appendingPathComponent("Agmente/SessionInfoSheet.swift"), encoding: .utf8)
+        if !sessionInfoText.contains("let serverId: UUID") || sessionInfoText.contains("serverId: UUID?") {
+            td2Hits.append("Agmente/SessionInfoSheet.swift: serverId must be non-optional UUID")
+        }
+        if sessionInfoText.contains("model.selectedServer") {
+            td2Hits.append("Agmente/SessionInfoSheet.swift: forbidden model.selectedServer read")
         }
         XCTAssertTrue(td2Hits.isEmpty, "SC-AC-010 TD-2 violations:\n\(td2Hits.joined(separator: "\n"))")
 

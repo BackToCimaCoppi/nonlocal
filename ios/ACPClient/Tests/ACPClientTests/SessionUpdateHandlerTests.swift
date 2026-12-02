@@ -792,4 +792,113 @@ final class SessionUpdateHandlerTests: XCTestCase {
         
         XCTAssertNil(sessionId)
     }
+
+    // MARK: - V5_TD8_UserImageChunkParsingTests (AC-26) & AC-61 NonlocalMethods 11-Method Contract
+
+    func testAC26_HandlerUserMessageImageSingleObjectArrayNoDataAndMixed() {
+        let validB64 = "iVBORw0KGgo="
+
+        // 1. Single object image with mimeType & data
+        let singleObjectParams: ACP.Value = .object([
+            "sessionId": .string("sess-img-1"),
+            "update": .object([
+                "sessionUpdate": .string("user_message_chunk"),
+                "content": .object([
+                    "type": .string("image"),
+                    "mimeType": .string("image/jpeg"),
+                    "data": .string(validB64),
+                ]),
+            ]),
+        ])
+        let singleEvents = handler.handle(params: singleObjectParams)
+        XCTAssertEqual(singleEvents, [
+            .userMessageImage(ACPUserImageContent(mimeType: "image/jpeg", data: validB64)),
+        ])
+
+        // 2. Array image without data -> explicit structured image placeholder event (never dropped)
+        let arrayNoDataParams: ACP.Value = .object([
+            "sessionId": .string("sess-img-1"),
+            "update": .object([
+                "sessionUpdate": .string("user_message_chunk"),
+                "content": .array([
+                    .object([
+                        "type": .string("image"),
+                    ]),
+                ]),
+            ]),
+        ])
+        let noDataEvents = handler.handle(params: arrayNoDataParams)
+        XCTAssertEqual(noDataEvents, [
+            .userMessageImage(ACPUserImageContent(mimeType: nil, data: nil)),
+        ])
+
+        // 3. Mixed array with text + image -> preserves both in order
+        let mixedParams: ACP.Value = .object([
+            "sessionId": .string("sess-img-1"),
+            "update": .object([
+                "sessionUpdate": .string("user_message_chunk"),
+                "content": .array([
+                    .object([
+                        "type": .string("text"),
+                        "text": .string("看这张"),
+                    ]),
+                    .object([
+                        "type": .string("image"),
+                        "mimeType": .string("image/png"),
+                        "data": .string(validB64),
+                    ]),
+                ]),
+            ]),
+        ])
+        let mixedEvents = handler.handle(params: mixedParams)
+        XCTAssertEqual(mixedEvents, [
+            .userMessage(text: "看这张"),
+            .userMessageImage(ACPUserImageContent(mimeType: "image/png", data: validB64)),
+        ])
+    }
+
+    func testAC61_NonlocalMethodsClosed11MethodSetUnchanged() throws {
+        let expectedMethods: Set<String> = [
+            "nonlocal/sync",
+            "nonlocal/turn_completed",
+            "nonlocal/session_stale",
+            "nonlocal/rename_session",
+            "nonlocal/usage",
+            "nonlocal/usage_updated",
+            "nonlocal/session_info",
+            "nonlocal/session_deleted",
+            "nonlocal/delete_session",
+            "nonlocal/fs_list",
+            "nonlocal/fs_read_file",
+        ]
+
+        let runtimeMethods: Set<String> = [
+            NonlocalMethods.sessionSync,
+            NonlocalMethods.turnCompleted,
+            NonlocalMethods.sessionStale,
+            NonlocalMethods.renameSession,
+            NonlocalMethods.usage,
+            NonlocalMethods.usageUpdated,
+            NonlocalMethods.sessionInfo,
+            NonlocalMethods.sessionDeleted,
+            NonlocalMethods.deleteSession,
+            NonlocalMethods.fsList,
+            NonlocalMethods.fsReadFile,
+        ]
+        XCTAssertEqual(runtimeMethods, expectedMethods)
+        XCTAssertEqual(runtimeMethods.count, 11)
+
+        // Also scan NonlocalMethods.swift source to prove no 12th nonlocal/* method was introduced
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // ACPClientTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // ACPClient package root
+            .appendingPathComponent("Sources/ACPClient/ACP/NonlocalMethods.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let regex = try NSRegularExpression(pattern: #"public static let \w+\s*=\s*"(nonlocal/[^"]+)""#)
+        let nsSource = source as NSString
+        let matches = regex.matches(in: source, range: NSRange(location: 0, length: nsSource.length))
+        let declaredMethods = Set(matches.map { nsSource.substring(with: $0.range(at: 1)) })
+        XCTAssertEqual(declaredMethods, expectedMethods, "AC-61: NonlocalMethods must remain closed to exact 11 methods")
+    }
 }

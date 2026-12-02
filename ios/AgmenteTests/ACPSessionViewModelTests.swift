@@ -1619,4 +1619,387 @@ final class ACPSessionViewModelTests: XCTestCase {
         XCTAssertFalse(vm.isStreaming)
         XCTAssertFalse(vm.isActivelyRunning)
     }
+
+    // MARK: - V5_TD8_FailedAnchorDeleteAndImagePlaceholderTests (AC-27, AC-28, AC-30, AC-31)
+
+    func testAC27_FailedPromptHistoryAnchorReplaysInPlaceWithFingerprintAndCountFallback() {
+        let serverId = UUID()
+        let sessionId = "S-TD8-AC27"
+
+        // Scenario 1: Matching preceding message fingerprint
+        do {
+            let vm = makeViewModel()
+            vm.setSessionContext(serverId: serverId, sessionId: sessionId)
+
+            vm.addUserMessage(content: "U1", images: [])
+            vm.addAssistantMessage("A1")
+            let uFailId = vm.addUserMessage(content: "U_fail", images: [])
+            vm.recordPendingPromptDelivery(userMessageId: uFailId, promptText: "U_fail", images: [], clientTurnId: nil)
+            let eFailId = vm.addSystemErrorMessage("Send failed")
+            vm.markPendingPromptDeliveryFailed(errorMessageId: eFailId)
+
+            // Subsequent successful turn 2
+            vm.addUserMessage(content: "U2", images: [])
+            vm.addAssistantMessage("A2")
+
+            // Replay authoritative server history [U1, A1, U2, A2]
+            vm.beginHistoryReplay(preserveExistingMessages: false)
+            for (kind, text) in [("user_message_chunk", "U1"), ("agent_message_chunk", "A1"), ("user_message_chunk", "U2"), ("agent_message_chunk", "A2")] {
+                let params: ACP.Value = .object([
+                    "sessionId": .string(sessionId),
+                    "update": .object([
+                        "sessionUpdate": .string(kind),
+                        "content": .object(["type": .string("text"), "text": .string(text)]),
+                    ]),
+                ])
+                vm.handleChatUpdate(params, activeSessionId: sessionId, serverId: serverId)
+            }
+            vm.finishHistoryReplay(clearRemainingStreaming: true)
+
+            XCTAssertEqual(
+                vm.chatMessages.map(\.content),
+                ["U1", "A1", "U_fail", "Send failed", "U2", "A2"],
+                "AC-27 (matched anchor): failed bubble pair must re-insert immediately after A1, never pushed to bottom"
+            )
+            XCTAssertEqual(vm.chatMessages[2].id, uFailId)
+            XCTAssertEqual(vm.chatMessages[3].id, eFailId)
+        }
+
+        // Scenario 2: Server replay replaces all IDs & content (fingerprint miss) -> fallback to precedingConfirmedCount == 2
+        do {
+            let vm = makeViewModel()
+            vm.setSessionContext(serverId: serverId, sessionId: sessionId)
+
+            vm.addUserMessage(content: "U1_orig", images: [])
+            vm.addAssistantMessage("A1_orig")
+            let uFailId = vm.addUserMessage(content: "U_fail", images: [])
+            vm.recordPendingPromptDelivery(userMessageId: uFailId, promptText: "U_fail", images: [], clientTurnId: nil)
+            let eFailId = vm.addSystemErrorMessage("Send failed")
+            vm.markPendingPromptDeliveryFailed(errorMessageId: eFailId)
+
+            vm.beginHistoryReplay(preserveExistingMessages: false)
+            for (kind, text) in [("user_message_chunk", "U1_new"), ("agent_message_chunk", "A1_new"), ("user_message_chunk", "U2_new"), ("agent_message_chunk", "A2_new")] {
+                let params: ACP.Value = .object([
+                    "sessionId": .string(sessionId),
+                    "update": .object([
+                        "sessionUpdate": .string(kind),
+                        "content": .object(["type": .string("text"), "text": .string(text)]),
+                    ]),
+                ])
+                vm.handleChatUpdate(params, activeSessionId: sessionId, serverId: serverId)
+            }
+            vm.finishHistoryReplay(clearRemainingStreaming: true)
+
+            XCTAssertEqual(
+                vm.chatMessages.map(\.content),
+                ["U1_new", "A1_new", "U_fail", "Send failed", "U2_new", "A2_new"],
+                "AC-27 (fingerprint miss fallback): failed bubble pair must re-insert at clamped precedingConfirmedCount (index 2)"
+            )
+            XCTAssertEqual(vm.chatMessages[2].id, uFailId)
+            XCTAssertEqual(vm.chatMessages[3].id, eFailId)
+        }
+    }
+
+    func testAC28_DismissFailedDeliveryRemovesFromMemoryBufferAndCoreDataIncludingEmptySession() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TD8_AC28_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storeURL = tempDir.appendingPathComponent("ac28.sqlite")
+        let persistence = PersistenceController(storeURL: storeURL)
+        defer {
+            let coord = persistence.container.persistentStoreCoordinator
+            for store in coord.persistentStores { try? coord.remove(store) }
+        }
+        let storage = SessionStorage(container: persistence.container)
+        let serverId = UUID()
+        storage.saveServer(ACPServerConfiguration(
+            id: serverId, name: "Disk", scheme: "ws", host: "127.0.0.1:19828", token: "", workingDirectory: "/tmp"
+        ))
+
+        let suite = "TD8_AC28.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let manager = ACPClientManager(defaults: defaults, shouldStartNetworkMonitoring: false)
+        let cache = ChatMessageCache()
+        let serverVM = ServerViewModel(
+            id: serverId, name: "Disk", scheme: "ws", host: "127.0.0.1:19828", token: "",
+            workingDirectory: "/tmp", connectionManager: manager,
+            getService: { nil }, append: { _ in }, logWire: { _, _ in },
+            cacheDelegate: cache, storage: storage
+        )
+
+        // Case 1: Session with [U1, A1, U_fail, E_fail] -> dismiss leaves [U1, A1] on cold reload
+        let s1 = "sess-ac28-multi"
+        serverVM.setActiveSession(s1)
+        let vm1 = try XCTUnwrap(serverVM.currentSessionViewModel)
+        vm1.addUserMessage(content: "U1", images: [])
+        vm1.addAssistantMessage("A1")
+        let uFail1 = vm1.addUserMessage(content: "U_fail_1", images: [])
+        vm1.recordPendingPromptDelivery(userMessageId: uFail1, promptText: "U_fail_1", images: [], clientTurnId: nil)
+        let eFail1 = vm1.addSystemErrorMessage("Err1")
+        vm1.markPendingPromptDeliveryFailed(errorMessageId: eFail1)
+        vm1.saveChatState(persistToStorage: true)
+
+        vm1.dismissFailedDelivery(for: uFail1)
+        XCTAssertNil(vm1.failedDeliveriesByMessageId[uFail1])
+        XCTAssertEqual(vm1.chatMessages.map(\.content), ["U1", "A1"])
+
+        cache.clearCache(for: serverId, sessionId: s1)
+        let reloaded1 = serverVM.loadChatFromStorage(sessionId: s1)
+        XCTAssertEqual(reloaded1.map(\.content), ["U1", "A1"], "AC-28 case 1: Core Data cold reload must contain only [U1, A1]")
+
+        // Case 2: Session with ONLY [U_fail, E_fail] -> dismiss persists allowEmpty: true -> 0 messages on cold reload
+        let s2 = "sess-ac28-only-fail"
+        serverVM.setActiveSession(s2)
+        let vm2 = try XCTUnwrap(serverVM.currentSessionViewModel)
+        let uFail2 = vm2.addUserMessage(content: "OnlyFail", images: [])
+        vm2.recordPendingPromptDelivery(userMessageId: uFail2, promptText: "OnlyFail", images: [], clientTurnId: nil)
+        let eFail2 = vm2.addSystemErrorMessage("ErrOnly")
+        vm2.markPendingPromptDeliveryFailed(errorMessageId: eFail2)
+        vm2.saveChatState(persistToStorage: true)
+        XCTAssertEqual(serverVM.loadChatFromStorage(sessionId: s2).count, 2)
+
+        vm2.dismissFailedDelivery(for: uFail2)
+        XCTAssertNil(vm2.failedDeliveriesByMessageId[uFail2])
+        XCTAssertTrue(vm2.chatMessages.isEmpty)
+
+        cache.clearCache(for: serverId, sessionId: s2)
+        let reloaded2 = serverVM.loadChatFromStorage(sessionId: s2)
+        XCTAssertTrue(reloaded2.isEmpty, "AC-28 case 2: deleting sole failed message must persist empty via allowEmpty: true and never resurrect")
+    }
+
+    func testAC30_ImageOnlyUserMessagesPersistViaSegmentsDataWithoutSchemaChangeAndMapToSingleLinePlaceholder() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TD8_AC30_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storeURL = tempDir.appendingPathComponent("ac30.sqlite")
+        let persistence = PersistenceController(storeURL: storeURL)
+        defer {
+            let coord = persistence.container.persistentStoreCoordinator
+            for store in coord.persistentStores { try? coord.remove(store) }
+        }
+        let storage = SessionStorage(container: persistence.container)
+        let serverId = UUID()
+        storage.saveServer(ACPServerConfiguration(
+            id: serverId, name: "Disk", scheme: "ws", host: "127.0.0.1:19830", token: "", workingDirectory: "/tmp"
+        ))
+
+        let suite = "TD8_AC30.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let manager = ACPClientManager(defaults: defaults, shouldStartNetworkMonitoring: false)
+        let cache = ChatMessageCache()
+        let serverVM = ServerViewModel(
+            id: serverId, name: "Disk", scheme: "ws", host: "127.0.0.1:19830", token: "",
+            workingDirectory: "/tmp", connectionManager: manager,
+            getService: { nil }, append: { _ in }, logWire: { _, _ in },
+            cacheDelegate: cache, storage: storage
+        )
+
+        let mapper = ChatEntryMapper()
+        let expectedPlaceholderText = AppLocalization.localized("[Image]")
+
+        // Case 1: Server replay of image-only user_message_chunk without data
+        let s1 = "sess-ac30-replay"
+        serverVM.setActiveSession(s1)
+        let vm1 = try XCTUnwrap(serverVM.currentSessionViewModel)
+        vm1.beginHistoryReplay(preserveExistingMessages: false)
+        let noDataParams: ACP.Value = .object([
+            "sessionId": .string(s1),
+            "update": .object([
+                "sessionUpdate": .string("user_message_chunk"),
+                "content": .array([.object(["type": .string("image")])]),
+            ]),
+        ])
+        vm1.handleChatUpdate(noDataParams, activeSessionId: s1, serverId: serverId)
+        vm1.finishHistoryReplay(clearRemainingStreaming: true)
+
+        XCTAssertEqual(vm1.chatMessages.count, 1)
+        XCTAssertEqual(vm1.chatMessages[0].content, "", "AC-30: localized placeholder must never be written into ChatMessage.content")
+        XCTAssertTrue(vm1.chatMessages[0].hasImagePlaceholder)
+
+        // Cold reload from Core Data (offline)
+        cache.clearCache(for: serverId, sessionId: s1)
+        let cold1 = serverVM.loadChatFromStorage(sessionId: s1)
+        XCTAssertEqual(cold1.count, 1)
+        XCTAssertEqual(cold1[0].content, "")
+        XCTAssertTrue(cold1[0].hasImagePlaceholder, "AC-30 case 1: hasImagePlaceholder must survive Core Data segmentsData round-trip")
+        XCTAssertTrue(cold1[0].images.isEmpty)
+
+        let entries1 = mapper.entries(from: cold1)
+        XCTAssertEqual(entries1.count, 1)
+        XCTAssertEqual(entries1[0].kind, .userText, "AC-30: placeholder must NOT use 80pt .userImages row")
+        XCTAssertTrue(entries1[0].isImagePlaceholder)
+        XCTAssertEqual(entries1[0].text, expectedPlaceholderText)
+        let singleLineHeight1 = ChatTextMetrics.measureSize(
+            for: entries1[0].text,
+            font: .preferredFont(forTextStyle: .callout),
+            maxWidth: 300
+        ).height + 14
+        XCTAssertLessThan(singleLineHeight1, 80, "AC-30: single-line image placeholder height must be < 80pt")
+
+        // Case 2: Local send addUserMessage(content: "", images: [validImg]) -> Core Data cold reload (images == [])
+        let s2 = "sess-ac30-local"
+        serverVM.setActiveSession(s2)
+        let vm2 = try XCTUnwrap(serverVM.currentSessionViewModel)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let sampleImg = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20), format: format).image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        }
+        let validImg = ChatImageData(thumbnail: sampleImg, mimeType: "image/jpeg")
+        vm2.addUserMessage(content: "", images: [validImg])
+
+        XCTAssertEqual(vm2.chatMessages.count, 1)
+        XCTAssertEqual(vm2.chatMessages[0].content, "")
+        XCTAssertTrue(vm2.chatMessages[0].hasImagePlaceholder)
+
+        cache.clearCache(for: serverId, sessionId: s2)
+        let cold2 = serverVM.loadChatFromStorage(sessionId: s2)
+        XCTAssertEqual(cold2.count, 1)
+        XCTAssertEqual(cold2[0].content, "")
+        XCTAssertTrue(cold2[0].images.isEmpty)
+        XCTAssertTrue(cold2[0].hasImagePlaceholder, "AC-30 case 2: local image-only send must stay visible via segmentsData placeholder after cold start")
+
+        let entries2 = mapper.entries(from: cold2)
+        XCTAssertEqual(entries2.count, 1)
+        XCTAssertEqual(entries2[0].kind, .userText)
+        XCTAssertTrue(entries2[0].isImagePlaceholder)
+        XCTAssertEqual(entries2[0].text, expectedPlaceholderText)
+        let singleLineHeight2 = ChatTextMetrics.measureSize(
+            for: entries2[0].text,
+            font: .preferredFont(forTextStyle: .callout),
+            maxWidth: 300
+        ).height + 14
+        XCTAssertLessThan(singleLineHeight2, 80)
+    }
+
+    func testAC31_UserImageReplayDecodableAndMixedChunksNeverPolluteText() throws {
+        let serverId = UUID()
+        let sessionId = "S-TD8-AC31"
+        let mapper = ChatEntryMapper()
+
+        // Create valid JPEG base64
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let sampleImg = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16), format: format).image { ctx in
+            UIColor.systemGreen.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+        let validJpegB64 = try XCTUnwrap(sampleImg.jpegData(compressionQuality: 0.8)).base64EncodedString()
+
+        // 1. Decodable pure image user_message_chunk -> .userImages thumbnail row
+        do {
+            let vm = makeViewModel()
+            vm.setSessionContext(serverId: serverId, sessionId: sessionId)
+            let params: ACP.Value = .object([
+                "sessionId": .string(sessionId),
+                "update": .object([
+                    "sessionUpdate": .string("user_message_chunk"),
+                    "content": .object([
+                        "type": .string("image"),
+                        "mimeType": .string("image/jpeg"),
+                        "data": .string(validJpegB64),
+                    ]),
+                ]),
+            ])
+            vm.handleChatUpdate(params, activeSessionId: sessionId, serverId: serverId)
+            XCTAssertEqual(vm.chatMessages.count, 1)
+            XCTAssertEqual(vm.chatMessages[0].images.count, 1)
+            XCTAssertEqual(vm.chatMessages[0].content, "")
+
+            let entries = mapper.entries(from: vm.chatMessages)
+            XCTAssertEqual(entries.map(\.kind), [.userImages])
+        }
+
+        // 2. Single array chunk with text + image -> text stays clean, zero placeholder entry
+        do {
+            let vm = makeViewModel()
+            vm.setSessionContext(serverId: serverId, sessionId: sessionId)
+            let params: ACP.Value = .object([
+                "sessionId": .string(sessionId),
+                "update": .object([
+                    "sessionUpdate": .string("user_message_chunk"),
+                    "content": .array([
+                        .object(["type": .string("text"), "text": .string("Please check this error")]),
+                        .object(["type": .string("image"), "mimeType": .string("image/jpeg"), "data": .string(validJpegB64)]),
+                    ]),
+                ]),
+            ])
+            vm.handleChatUpdate(params, activeSessionId: sessionId, serverId: serverId)
+            XCTAssertEqual(vm.chatMessages.count, 1)
+            XCTAssertEqual(vm.chatMessages[0].content, "Please check this error")
+            XCTAssertEqual(vm.chatMessages[0].images.count, 1)
+            let entries = mapper.entries(from: vm.chatMessages)
+            XCTAssertEqual(entries.map(\.kind), [.userImages, .userText])
+            XCTAssertFalse(entries.contains { $0.isImagePlaceholder })
+        }
+
+        // 3a. Cross-chunk same turn: image chunk (no data) first, then text chunk -> merged cleanly without placeholder
+        do {
+            let vm = makeViewModel()
+            vm.setSessionContext(serverId: serverId, sessionId: sessionId)
+            let imgParams: ACP.Value = .object([
+                "sessionId": .string(sessionId),
+                "update": .object([
+                    "sessionUpdate": .string("user_message_chunk"),
+                    "content": .object(["type": .string("image")]),
+                ]),
+            ])
+            let textParams: ACP.Value = .object([
+                "sessionId": .string(sessionId),
+                "update": .object([
+                    "sessionUpdate": .string("user_message_chunk"),
+                    "content": .object(["type": .string("text"), "text": .string("Please check this error")]),
+                ]),
+            ])
+            vm.handleChatUpdate(imgParams, activeSessionId: sessionId, serverId: serverId)
+            vm.handleChatUpdate(textParams, activeSessionId: sessionId, serverId: serverId)
+
+            XCTAssertEqual(vm.chatMessages.count, 1)
+            XCTAssertEqual(vm.chatMessages[0].content, "Please check this error")
+            let entries = mapper.entries(from: vm.chatMessages)
+            XCTAssertEqual(entries.map(\.kind), [.userText])
+            XCTAssertEqual(entries[0].text, "Please check this error")
+            XCTAssertFalse(entries[0].isImagePlaceholder)
+        }
+
+        // 3b. Cross-chunk same turn: text chunk first, then image chunk (no data) -> merged cleanly without placeholder
+        do {
+            let vm = makeViewModel()
+            vm.setSessionContext(serverId: serverId, sessionId: sessionId)
+            let textParams: ACP.Value = .object([
+                "sessionId": .string(sessionId),
+                "update": .object([
+                    "sessionUpdate": .string("user_message_chunk"),
+                    "content": .object(["type": .string("text"), "text": .string("Please check this error")]),
+                ]),
+            ])
+            let imgParams: ACP.Value = .object([
+                "sessionId": .string(sessionId),
+                "update": .object([
+                    "sessionUpdate": .string("user_message_chunk"),
+                    "content": .object(["type": .string("image")]),
+                ]),
+            ])
+            vm.handleChatUpdate(textParams, activeSessionId: sessionId, serverId: serverId)
+            vm.handleChatUpdate(imgParams, activeSessionId: sessionId, serverId: serverId)
+
+            XCTAssertEqual(vm.chatMessages.count, 1)
+            XCTAssertEqual(vm.chatMessages[0].content, "Please check this error")
+            let entries = mapper.entries(from: vm.chatMessages)
+            XCTAssertEqual(entries.map(\.kind), [.userText])
+            XCTAssertEqual(entries[0].text, "Please check this error")
+            XCTAssertFalse(entries[0].isImagePlaceholder)
+        }
+    }
 }

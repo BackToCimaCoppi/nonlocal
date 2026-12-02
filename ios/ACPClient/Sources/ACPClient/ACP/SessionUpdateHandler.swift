@@ -3,6 +3,29 @@ import ACP
 
 // MARK: - Session Update Events
 
+/// Structured image block carried inside a `user_message_chunk` session update.
+public struct ACPUserImageContent: Equatable, Sendable {
+    public let mimeType: String?
+    public let data: String?
+
+    public init(mimeType: String? = nil, data: String? = nil) {
+        self.mimeType = mimeType
+        self.data = data
+    }
+
+    /// Whether this image block includes non-empty encoded payload data.
+    public var hasData: Bool {
+        guard let data else { return false }
+        return !data.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+/// Ordered content block parsed from a `user_message_chunk` update payload.
+public enum ACPUserMessageBlock: Equatable, Sendable {
+    case text(String)
+    case image(ACPUserImageContent)
+}
+
 /// High-level events emitted when interpreting session/update notifications.
 public enum ACPSessionUpdateEvent: Equatable, Sendable {
     /// Agent is streaming thought/reasoning content.
@@ -10,6 +33,9 @@ public enum ACPSessionUpdateEvent: Equatable, Sendable {
     
     /// User message chunk (typically echo of submitted prompt during replay).
     case userMessage(text: String)
+
+    /// User message image block (with optional Base64 payload, or placeholder when `data` is absent).
+    case userMessageImage(ACPUserImageContent)
     
     /// Agent is streaming response text.
     case agentMessage(text: String)
@@ -240,9 +266,15 @@ public final class ACPSessionUpdateHandler: Sendable {
             return [.agentThought(text: text)]
             
         case "user_message_chunk":
-            let text = ACPSessionUpdateParser.userMessageText(from: update)
-            guard !text.isEmpty else { return [] }
-            return [.userMessage(text: text)]
+            let blocks = ACPSessionUpdateParser.userMessageBlocks(from: update)
+            return blocks.map { block in
+                switch block {
+                case .text(let text):
+                    return .userMessage(text: text)
+                case .image(let image):
+                    return .userMessageImage(image)
+                }
+            }
             
         case "agent_message_chunk":
             let text = ACPSessionUpdateParser.extractText(from: update)

@@ -127,6 +127,27 @@ enum QuotaUsageMerger {
         current: NonlocalUsageResult?,
         now: Date
     ) -> NonlocalUsageResult {
+        if let current, incoming.lastError != nil {
+            let incomingDate = parseISO8601(incoming.fetchedAt)
+            let currentDate = parseISO8601(current.fetchedAt)
+            let isCurrentDirtyFuture = currentDate.map { $0.timeIntervalSince(now) > maxFutureSkewSeconds } ?? false
+            let isNotOlder: Bool = {
+                if isCurrentDirtyFuture && incomingDate != nil { return true }
+                if let incomingDate, let currentDate { return incomingDate >= currentDate }
+                return true
+            }()
+            if isNotOlder {
+                return NonlocalUsageResult(
+                    fetchedAt: incoming.fetchedAt ?? current.fetchedAt,
+                    ageSeconds: incoming.ageSeconds ?? current.ageSeconds,
+                    ttlSeconds: incoming.ttlSeconds,
+                    refreshing: incoming.refreshing,
+                    tier: incoming.tier ?? current.tier,
+                    groups: incoming.groups.isEmpty ? current.groups : incoming.groups,
+                    lastError: incoming.lastError
+                )
+            }
+        }
         guard shouldAccept(incoming: incoming, current: current, now: now) else {
             return current ?? incoming
         }
@@ -134,11 +155,20 @@ enum QuotaUsageMerger {
     }
 
     /// Computes the next foreground poll delay: `max(1s, ttl - effectiveAge)`.
+    /// TD-3: When a snapshot carries `lastError != nil` and is stale (`ageSeconds >= ttl` or
+    /// expired `fetchedAt`), enforces full `ttl` backoff instead of a 1.0s tight loop.
     static func nextRefreshDelay(
         snapshot: NonlocalUsageResult?,
         now: Date
     ) -> TimeInterval {
         let ttl = TimeInterval(max(1, snapshot?.ttlSeconds ?? 180))
+        if snapshot?.lastError != nil {
+            let staleByAge = snapshot?.ageSeconds.map { TimeInterval(max(0, $0)) >= ttl } ?? false
+            let staleByFetchedAt = parseISO8601(snapshot?.fetchedAt).map { now.timeIntervalSince($0) >= ttl } ?? false
+            if staleByAge || staleByFetchedAt {
+                return ttl
+            }
+        }
         if let age = snapshot?.ageSeconds {
             return max(1.0, ttl - TimeInterval(max(0, age)))
         }
@@ -159,6 +189,9 @@ enum QuotaUsageMerger {
         now: Date
     ) -> Bool {
         guard let snapshot else { return true }
+        if snapshot.lastError != nil {
+            return true
+        }
         guard let fetchedDate = parseISO8601(snapshot.fetchedAt) else { return true }
         let ttl = TimeInterval(max(1, snapshot.ttlSeconds))
         let elapsed = now.timeIntervalSince(fetchedDate)

@@ -20,9 +20,11 @@ struct PassiveStreamingSettleDelays: Sendable, Equatable {
 @MainActor
 final class PassiveStreamingSettler {
     private let delays: PassiveStreamingSettleDelays
+    private let nowProvider: () -> Date
     private var settleTask: Task<Void, Never>?
     private var settleToken: UInt64 = 0
     private var activeToolCallIds: Set<String> = []
+    private var activeToolAbsoluteDeadline: Date?
     private var sawAgentMessage: Bool = false
     private var sawUsageAfterMessage: Bool = false
     private var shouldNotifyOnSettle: Bool = false
@@ -30,6 +32,10 @@ final class PassiveStreamingSettler {
 
     /// Invoked once when the idle window elapses; argument indicates whether listeners should be notified.
     var onSettle: ((Bool) -> Void)?
+
+    var activeToolNs: UInt64 {
+        delays.activeToolNs
+    }
 
     var hasUnresolvedPassiveToolCalls: Bool {
         !activeToolCallIds.isEmpty
@@ -39,8 +45,12 @@ final class PassiveStreamingSettler {
         deferredStopCompletion || !activeToolCallIds.isEmpty
     }
 
-    init(delays: PassiveStreamingSettleDelays = .default) {
+    init(
+        delays: PassiveStreamingSettleDelays = .default,
+        nowProvider: @escaping () -> Date = { Date() }
+    ) {
         self.delays = delays
+        self.nowProvider = nowProvider
     }
 
     deinit {
@@ -56,6 +66,7 @@ final class PassiveStreamingSettler {
     func reset() {
         cancelTimer()
         activeToolCallIds.removeAll()
+        activeToolAbsoluteDeadline = nil
         sawAgentMessage = false
         sawUsageAfterMessage = false
         shouldNotifyOnSettle = false
@@ -65,13 +76,15 @@ final class PassiveStreamingSettler {
     func markDeferredStopCompletion(
         hasUnresolvedToolCalls: Bool,
         notifyOnSettle: Bool,
-        canSchedule: Bool
+        canSchedule: Bool,
+        absoluteDeadline: Date? = nil
     ) {
         if hasUnresolvedToolCalls && activeToolCallIds.isEmpty {
             activeToolCallIds.insert("__nonlocal_unresolved_tool__")
         }
         deferredStopCompletion = true
         shouldNotifyOnSettle = notifyOnSettle
+        activeToolAbsoluteDeadline = hasUnresolvedToolCalls ? absoluteDeadline : nil
         if canSchedule {
             scheduleSettle()
         } else {
@@ -131,7 +144,7 @@ final class PassiveStreamingSettler {
             if canSchedule {
                 scheduleSettle()
             }
-        case .userMessage, .modeChange, .configOptionsUpdate, .availableCommandsUpdate, .sessionInfoUpdate, .plan:
+        case .userMessage, .userMessageImage, .modeChange, .configOptionsUpdate, .availableCommandsUpdate, .sessionInfoUpdate, .plan:
             break
         }
     }
@@ -145,7 +158,7 @@ final class PassiveStreamingSettler {
     }
 
     private func scheduleSettle() {
-        let delayNs: UInt64 = {
+        let baseDelayNs: UInt64 = {
             if !activeToolCallIds.isEmpty {
                 return delays.activeToolNs
             }
@@ -156,6 +169,18 @@ final class PassiveStreamingSettler {
                 return delays.messageNs
             }
             return delays.thoughtOrCompletedToolNs
+        }()
+
+        let delayNs: UInt64 = {
+            if let deadline = activeToolAbsoluteDeadline {
+                let remainingSeconds = deadline.timeIntervalSince(nowProvider())
+                if remainingSeconds <= 0 {
+                    return 0
+                }
+                let remainingNs = UInt64((remainingSeconds * 1_000_000_000.0).rounded())
+                return min(baseDelayNs, remainingNs)
+            }
+            return baseDelayNs
         }()
 
         cancelTimer()

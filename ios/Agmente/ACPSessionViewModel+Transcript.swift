@@ -39,6 +39,9 @@ extension ACPSessionViewModel {
         case .userMessage(let text):
             appendUserChunk(text)
 
+        case .userMessageImage(let imageContent):
+            appendUserImage(imageContent)
+
         case .agentMessage(let text):
             if !activeReplayMode, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 clearPendingPromptDelivery()
@@ -218,6 +221,9 @@ extension ACPSessionViewModel {
     /// Buffers incoming `session/update` replay mutations off `@Published chatMessages`,
     /// skipping intermediate Core Data writes and redundant content rebuilds until replay ends.
     func beginHistoryReplay(preserveExistingMessages: Bool = false) {
+        if !isPreSendHistoryReplayActive {
+            pendingPreSendLoadCompletionsToIgnore = 0
+        }
         passiveSettler.reset()
         if !preserveExistingMessages {
             hasExplicitActiveTurn = false
@@ -245,7 +251,11 @@ extension ACPSessionViewModel {
     }
 
     /// Commits buffered replay mutations to `chatMessages` in a single UI + storage update.
-    func finishHistoryReplay(clearRemainingStreaming: Bool = true) {
+    func finishHistoryReplay(
+        clearRemainingStreaming: Bool = true,
+        clearReplayedStreamingBeforeTrailing: Bool = false,
+        unconditionalTrailingMessages: [ChatMessage] = []
+    ) {
         guard activeReplayMode else { return }
         activeReplayMode = false
         var buffer = replayBufferMessages ?? []
@@ -266,32 +276,108 @@ extension ACPSessionViewModel {
             liveActivityStatus = nil
             recentToolCallMetadata.removeAll()
             clearTrackedACPPendingPermissions(forSessionId: currentSessionId)
+        } else if clearReplayedStreamingBeforeTrailing {
+            clearAllStreamingFlags(in: &buffer)
         }
 
         let keepIds = clearRemainingStreaming ? [] : activeACPPermissionRequestIds(forSessionId: currentSessionId)
         buffer = Self.sanitizeProcessArtifacts(in: buffer, keepPermissionRequestIds: keepIds)
-        rebuildToolCallLocations(from: buffer)
 
         if !failedDeliveriesByMessageId.isEmpty {
-            var failedBubbleIds = Set<UUID>()
-            for record in failedDeliveriesByMessageId.values {
-                failedBubbleIds.insert(record.userMessageId)
-                if let errorMessageId = record.errorMessageId {
-                    failedBubbleIds.insert(errorMessageId)
-                }
-            }
+            let confirmedMessages = buffer
             var bufferIds = Set(buffer.map(\.id))
-            for existing in chatMessages where failedBubbleIds.contains(existing.id) && !bufferIds.contains(existing.id) {
-                buffer.append(existing)
-                bufferIds.insert(existing.id)
+            var existingById: [UUID: ChatMessage] = [:]
+            existingById.reserveCapacity(chatMessages.count)
+            for msg in chatMessages {
+                existingById[msg.id] = msg
+            }
+
+            struct PendingInsertion {
+                let slot: Int
+                let createdOrder: UInt64
+                let messages: [ChatMessage]
+            }
+
+            var insertions: [PendingInsertion] = []
+            for record in failedDeliveriesByMessageId.values {
+                var pair: [ChatMessage] = []
+                if let userMsg = existingById[record.userMessageId], !bufferIds.contains(userMsg.id) {
+                    pair.append(userMsg)
+                    bufferIds.insert(userMsg.id)
+                }
+                if let errorId = record.errorMessageId,
+                   let errorMsg = existingById[errorId],
+                   !bufferIds.contains(errorMsg.id) {
+                    pair.append(errorMsg)
+                    bufferIds.insert(errorMsg.id)
+                }
+                guard !pair.isEmpty else { continue }
+
+                let targetSlot = Self.resolveFailedAnchorSlot(
+                    record.anchor,
+                    in: confirmedMessages
+                )
+                insertions.append(
+                    PendingInsertion(
+                        slot: targetSlot,
+                        createdOrder: record.createdOrder,
+                        messages: pair
+                    )
+                )
+            }
+
+            insertions.sort { lhs, rhs in
+                if lhs.slot != rhs.slot { return lhs.slot < rhs.slot }
+                return lhs.createdOrder < rhs.createdOrder
+            }
+
+            var insertedOffset = 0
+            for insertion in insertions {
+                let index = min(max(0, insertion.slot + insertedOffset), buffer.count)
+                buffer.insert(contentsOf: insertion.messages, at: index)
+                insertedOffset += insertion.messages.count
             }
         }
+
+        if !unconditionalTrailingMessages.isEmpty {
+            buffer.append(contentsOf: unconditionalTrailingMessages)
+        }
+
+        rebuildToolCallLocations(from: buffer)
 
         chatMessages = buffer
         if !clearRemainingStreaming {
             restoreStreamingState(from: chatMessages)
         }
         saveChatState(persistToStorage: true)
+    }
+
+    private static func resolveFailedAnchorSlot(
+        _ anchor: FailedPromptHistoryAnchor?,
+        in confirmedMessages: [ChatMessage]
+    ) -> Int {
+        guard let anchor else {
+            return confirmedMessages.count
+        }
+        if let precedingId = anchor.precedingMessageId,
+           let exactIdx = confirmedMessages.firstIndex(where: { $0.id == precedingId }) {
+            return exactIdx + 1
+        }
+        if let precedingRole = anchor.precedingMessageRole,
+           let precedingContent = anchor.precedingMessageContent {
+            let matchingIndices = confirmedMessages.indices.filter { idx in
+                confirmedMessages[idx].role == precedingRole
+                    && confirmedMessages[idx].content == precedingContent
+            }
+            if !matchingIndices.isEmpty {
+                let idealIndex = max(0, anchor.precedingConfirmedCount - 1)
+                let bestIdx = matchingIndices.min { lhs, rhs in
+                    abs(lhs - idealIndex) < abs(rhs - idealIndex)
+                } ?? matchingIndices[0]
+                return bestIdx + 1
+            }
+        }
+        return min(max(0, anchor.precedingConfirmedCount), confirmedMessages.count)
     }
 
     /// Drops an aborted replay buffer without modifying published `chatMessages`.
@@ -348,6 +434,46 @@ extension ACPSessionViewModel {
                 messages[last].content.append(text)
             } else {
                 messages.append(ChatMessage(role: .user, content: text, isStreaming: false))
+            }
+            return true
+        }
+        if didMutate {
+            saveChatState()
+        }
+    }
+
+    private func appendUserImage(_ imageContent: ACPUserImageContent) {
+        let decodedImage: ChatImageData? = {
+            guard let data = imageContent.data, !data.isEmpty else { return nil }
+            return ChatImageData.fromBase64(data, mimeType: imageContent.mimeType)
+        }()
+
+        let didMutate = withWorkingMessages { messages -> Bool in
+            if streamingMessageId != nil {
+                if let streamingIndex = messages.firstIndex(where: { $0.id == streamingMessageId }),
+                   streamingIndex > 0,
+                   messages[streamingIndex - 1].role == .user,
+                   (!messages[streamingIndex - 1].images.isEmpty || messages[streamingIndex - 1].hasImagePlaceholder) {
+                    return false
+                }
+                finishStreamingMessage(in: &messages)
+            }
+
+            if let last = messages.indices.last, messages[last].role == .user {
+                if let decodedImage {
+                    messages[last].images.append(decodedImage)
+                }
+                messages[last].hasImagePlaceholder = true
+            } else {
+                messages.append(
+                    ChatMessage(
+                        role: .user,
+                        content: "",
+                        isStreaming: false,
+                        images: decodedImage.map { [$0] } ?? [],
+                        hasImagePlaceholder: true
+                    )
+                )
             }
             return true
         }
@@ -418,10 +544,11 @@ extension ACPSessionViewModel {
     func ensureStreamingAssistantMessage(in messages: inout [ChatMessage]) -> Int {
         if let streamingId = streamingMessageId,
            let index = messages.firstIndex(where: { $0.id == streamingId && $0.role == .assistant }) {
-            // If a newer user prompt exists after the current streaming assistant row,
-            // this pointer is stale (commonly after reopen/merge). Start a fresh
-            // streaming assistant row at the tail so deltas attach to the latest turn.
-            if let lastUserIndex = messages.lastIndex(where: { $0.role == .user }),
+            // If a newer confirmed (non-failed) user prompt exists after the current streaming
+            // assistant row, this pointer is stale. Skip trailing failed user bubbles so an
+            // active prior turn continues appending to its original assistant bubble (TD-9 / DEC-11).
+            let failedIds = failedDeliveryMessageIds
+            if let lastUserIndex = messages.lastIndex(where: { $0.role == .user && !failedIds.contains($0.id) }),
                lastUserIndex > index {
                 messages[index].isStreaming = false
             } else {

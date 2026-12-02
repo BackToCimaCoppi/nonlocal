@@ -116,6 +116,77 @@ public enum ACPSessionUpdateParser {
         extractText(from: update)
     }
 
+    /// Extract ordered text and image blocks from a `user_message_chunk` update payload.
+    /// Supports string `content`, single-object `content` (text or image), and array `content`
+    /// (including mixed text + image blocks and image blocks without `data`).
+    public static func userMessageBlocks(from update: [String: ACP.Value]) -> [ACPUserMessageBlock] {
+        guard let content = update["content"] else { return [] }
+        switch content {
+        case .string(let text):
+            return text.isEmpty ? [] : [.text(text)]
+        case .object(let object):
+            var blocks: [ACPUserMessageBlock] = []
+            if let image = parseUserImageContent(from: object) {
+                blocks.append(.image(image))
+            }
+            if let text = extractText(fromObject: object), !text.isEmpty {
+                blocks.append(.text(text))
+            }
+            return blocks
+        case .array(let items):
+            var blocks: [ACPUserMessageBlock] = []
+            blocks.reserveCapacity(items.count)
+            for element in items {
+                switch element {
+                case .string(let text):
+                    if !text.isEmpty {
+                        blocks.append(.text(text))
+                    }
+                case .object(let object):
+                    if let image = parseUserImageContent(from: object) {
+                        blocks.append(.image(image))
+                    } else if let text = extractText(fromObject: object), !text.isEmpty {
+                        blocks.append(.text(text))
+                    }
+                default:
+                    break
+                }
+            }
+            return blocks
+        default:
+            return []
+        }
+    }
+
+    /// Extract only the image blocks from a `user_message_chunk` update payload.
+    public static func userMessageImages(from update: [String: ACP.Value]) -> [ACPUserImageContent] {
+        userMessageBlocks(from: update).compactMap { block in
+            if case .image(let image) = block { return image }
+            return nil
+        }
+    }
+
+    private static func parseUserImageContent(from object: [String: ACP.Value]) -> ACPUserImageContent? {
+        if object["type"]?.stringValue == "image" {
+            let rawMime = object["mimeType"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let mimeType = (rawMime?.isEmpty == false) ? rawMime : nil
+            let rawData = object["data"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let data = (rawData?.isEmpty == false) ? rawData : nil
+            return ACPUserImageContent(mimeType: mimeType, data: data)
+        }
+        if let nested = object["content"]?.objectValue, nested["type"]?.stringValue == "image" {
+            return parseUserImageContent(from: nested)
+        }
+        return nil
+    }
+
+    private static func extractText(fromObject object: [String: ACP.Value]) -> String? {
+        if let nestedText = object["content"]?.objectValue?["text"]?.stringValue {
+            return nestedText
+        }
+        return object["text"]?.stringValue
+    }
+
     public static func toolCallTitle(from update: [String: ACP.Value], fallback: String = "Unknown tool") -> String {
         let title = update["title"]?.stringValue
             ?? update["name"]?.stringValue

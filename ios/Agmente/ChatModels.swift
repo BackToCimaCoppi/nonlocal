@@ -16,6 +16,9 @@ struct ChatMessage: Identifiable, Equatable {
     var segments: [AssistantSegment]
     var images: [ChatImageData]
     var isError: Bool
+    /// Structured indicator that this user message carried image attachment(s), persisted
+    /// via `StoredMessageInfo.segmentsData` with zero Core Data schema change (TD-8).
+    var hasImagePlaceholder: Bool
 
     init(
         role: Role,
@@ -23,7 +26,8 @@ struct ChatMessage: Identifiable, Equatable {
         isStreaming: Bool,
         segments: [AssistantSegment] = [],
         images: [ChatImageData] = [],
-        isError: Bool = false
+        isError: Bool = false,
+        hasImagePlaceholder: Bool = false
     ) {
         self.id = UUID()
         self.role = role
@@ -32,6 +36,7 @@ struct ChatMessage: Identifiable, Equatable {
         self.segments = segments
         self.images = images
         self.isError = isError
+        self.hasImagePlaceholder = hasImagePlaceholder || (role == .user && !images.isEmpty)
     }
 
     /// Initialize from stored message info (for restoring from Core Data).
@@ -43,10 +48,14 @@ struct ChatMessage: Identifiable, Equatable {
         self.images = []
         self.segments = []
         self.isError = stored.isError
+        self.hasImagePlaceholder = false
 
-        if let segmentsData = stored.segmentsData,
-           let decoded = try? JSONDecoder().decode([CodableSegment].self, from: segmentsData) {
-            self.segments = decoded.map { $0.toSegment() }
+        if let segmentsData = stored.segmentsData {
+            if let decoded = try? JSONDecoder().decode([CodableSegment].self, from: segmentsData) {
+                self.segments = decoded.map { $0.toSegment() }
+            } else if let metadata = try? JSONDecoder().decode(StoredUserMessageMetadata.self, from: segmentsData) {
+                self.hasImagePlaceholder = metadata.hasImagePlaceholder
+            }
         }
     }
 
@@ -56,6 +65,8 @@ struct ChatMessage: Identifiable, Equatable {
         if !segments.isEmpty {
             let codableSegments = segments.map { CodableSegment(from: $0) }
             segmentsData = try? JSONEncoder().encode(codableSegments)
+        } else if role == .user && (hasImagePlaceholder || !images.isEmpty) {
+            segmentsData = try? JSONEncoder().encode(StoredUserMessageMetadata(hasImagePlaceholder: true))
         } else {
             segmentsData = nil
         }
@@ -69,6 +80,12 @@ struct ChatMessage: Identifiable, Equatable {
             isError: isError
         )
     }
+}
+
+/// Codable metadata payload persisted inside `StoredMessageInfo.segmentsData` for user messages
+/// without altering Core Data v3 Schema (TD-8).
+private struct StoredUserMessageMetadata: Codable {
+    let hasImagePlaceholder: Bool
 }
 
 /// Codable version of AssistantSegment for persistence.

@@ -38,11 +38,48 @@ struct PendingPromptDelivery: Equatable {
     var clientTurnId: String?
 }
 
+struct FailedPromptHistoryAnchor: Equatable {
+    /// Number of confirmed (non-failed) messages preceding this failed delivery at creation time.
+    let precedingConfirmedCount: Int
+    let precedingMessageRole: ChatMessage.Role?
+    let precedingMessageContent: String?
+    let precedingMessageId: UUID?
+}
+
 struct FailedPromptDelivery: Equatable {
     let userMessageId: UUID
     let errorMessageId: UUID?
     let promptText: String
     let images: [ImageAttachment]
+    let anchor: FailedPromptHistoryAnchor?
+    let createdOrder: UInt64
+
+    init(
+        userMessageId: UUID,
+        errorMessageId: UUID?,
+        promptText: String,
+        images: [ImageAttachment],
+        anchor: FailedPromptHistoryAnchor? = nil,
+        createdOrder: UInt64 = 0
+    ) {
+        self.userMessageId = userMessageId
+        self.errorMessageId = errorMessageId
+        self.promptText = promptText
+        self.images = images
+        self.anchor = anchor
+        self.createdOrder = createdOrder
+    }
+}
+
+struct PreSendReplaySnapshot {
+    let pendingUserMessage: ChatMessage?
+    let pendingStreamingMessage: ChatMessage?
+}
+
+struct DetachedPendingDeliverySnapshot {
+    let delivery: PendingPromptDelivery
+    let userMessage: ChatMessage?
+    let streamingMessage: ChatMessage?
 }
 
 /// Delegate protocol for session events that require app-level handling.
@@ -118,8 +155,15 @@ final class ACPSessionViewModel: ObservableObject {
     @Published var plan: [ACPPlanEntry] = []
     /// Single-line real-time activity indicator shown in the trailing spinner bubble for ACP sessions.
     @Published var liveActivityStatus: String?
+    /// Dedicated UI error message channel for pre-send 12 MB payload rejections (TD-7, never injected into chatMessages).
+    @Published var payloadSizeErrorMessage: String?
     private(set) var pendingPromptDelivery: PendingPromptDelivery?
     @Published private(set) var failedDeliveriesByMessageId: [UUID: FailedPromptDelivery] = [:]
+    var nextFailedDeliveryOrder: UInt64 = 0
+
+    /// Pre-send auto `session/load` isolation guard (TD-4).
+    private(set) var isPreSendHistoryReplayActive: Bool = false
+    var pendingPreSendLoadCompletionsToIgnore: Int = 0
 
     var failedDeliveryMessageIds: Set<UUID> {
         Set(failedDeliveriesByMessageId.keys)
@@ -151,10 +195,11 @@ final class ACPSessionViewModel: ObservableObject {
 
     init(
         dependencies: Dependencies,
-        passiveSettleDelays: PassiveStreamingSettleDelays = .default
+        passiveSettleDelays: PassiveStreamingSettleDelays = .default,
+        nowProvider: @escaping () -> Date = { Date() }
     ) {
         self.dependencies = dependencies
-        self.passiveSettler = PassiveStreamingSettler(delays: passiveSettleDelays)
+        self.passiveSettler = PassiveStreamingSettler(delays: passiveSettleDelays, nowProvider: nowProvider)
         self.passiveSettler.onSettle = { [weak self] notifySettle in
             guard let self,
                   !self.activeReplayMode,
@@ -233,6 +278,10 @@ final class ACPSessionViewModel: ObservableObject {
         passiveSettler.hasUnresolvedPassiveToolCalls
     }
 
+    var passiveActiveToolSeconds: TimeInterval {
+        TimeInterval(passiveSettler.activeToolNs) / 1_000_000_000.0
+    }
+
     var hasInMemorySessionData: Bool {
         !(replayBufferMessages ?? chatMessages).isEmpty
             || streamingMessageId != nil
@@ -274,9 +323,39 @@ final class ACPSessionViewModel: ObservableObject {
             return false
         }
 
+        return addImageAttachment(attachment)
+    }
+
+    @discardableResult
+    func addImageAttachment(_ attachment: ImageAttachment) -> Bool {
+        guard canAttachMoreImages else {
+            dependencies.append("Cannot attach more images (limit: \(ImageProcessor.maxAttachments))")
+            return false
+        }
         attachedImages.append(attachment)
         dependencies.append("Attached image (\(attachment.sizeDescription))")
         return true
+    }
+
+    /// Processes raw image `Data` off the main thread via ImageIO before attaching on `@MainActor` (TD-7).
+    @discardableResult
+    func addImageAttachment(from data: Data) async -> Bool {
+        guard canAttachMoreImages else {
+            dependencies.append("Cannot attach more images (limit: \(ImageProcessor.maxAttachments))")
+            return false
+        }
+        let attachment = await Task.detached(priority: .userInitiated) {
+            ImageProcessor.processImageData(data)
+        }.value
+        guard let attachment else {
+            dependencies.append("Failed to process image")
+            return false
+        }
+        return addImageAttachment(attachment)
+    }
+
+    func clearPayloadSizeError() {
+        payloadSizeErrorMessage = nil
     }
 
     func removeImageAttachment(_ id: UUID) {
@@ -603,12 +682,196 @@ final class ACPSessionViewModel: ObservableObject {
     func markPendingPromptDeliveryFailed(errorMessageId: UUID?) {
         guard let pending = pendingPromptDelivery else { return }
         pendingPromptDelivery = nil
+        let anchor = computeFailedPromptAnchor(
+            for: pending.userMessageId,
+            errorMessageId: errorMessageId,
+            in: chatMessages
+        )
+        nextFailedDeliveryOrder &+= 1
         failedDeliveriesByMessageId[pending.userMessageId] = FailedPromptDelivery(
             userMessageId: pending.userMessageId,
             errorMessageId: errorMessageId,
             promptText: pending.promptText,
-            images: pending.images
+            images: pending.images,
+            anchor: anchor,
+            createdOrder: nextFailedDeliveryOrder
         )
+    }
+
+    func computeFailedPromptAnchor(
+        for userMessageId: UUID,
+        errorMessageId: UUID?,
+        in messages: [ChatMessage]
+    ) -> FailedPromptHistoryAnchor {
+        var excludedIds = Set<UUID>()
+        excludedIds.insert(userMessageId)
+        if let errorMessageId {
+            excludedIds.insert(errorMessageId)
+        }
+        for record in failedDeliveriesByMessageId.values {
+            excludedIds.insert(record.userMessageId)
+            if let existingErrId = record.errorMessageId {
+                excludedIds.insert(existingErrId)
+            }
+        }
+
+        let userIndex = messages.firstIndex(where: { $0.id == userMessageId }) ?? messages.endIndex
+        let confirmedPrefix = messages[..<userIndex].filter { !excludedIds.contains($0.id) }
+        let lastConfirmed = confirmedPrefix.last
+        return FailedPromptHistoryAnchor(
+            precedingConfirmedCount: confirmedPrefix.count,
+            precedingMessageRole: lastConfirmed?.role,
+            precedingMessageContent: lastConfirmed?.content,
+            precedingMessageId: lastConfirmed?.id
+        )
+    }
+
+    /// Atomically removes a failed prompt bubble and its associated error bubble from memory,
+    /// replay buffer, and Core Data (`allowEmpty: true` so deleting the last message never resurrects it; TD-8).
+    func dismissFailedDelivery(for userMessageId: UUID) {
+        guard let record = failedDeliveriesByMessageId.removeValue(forKey: userMessageId) else {
+            return
+        }
+        var idsToRemove: Set<UUID> = [record.userMessageId]
+        if let errorMessageId = record.errorMessageId {
+            idsToRemove.insert(errorMessageId)
+        }
+        chatMessages.removeAll { idsToRemove.contains($0.id) }
+        if replayBufferMessages != nil {
+            replayBufferMessages?.removeAll { idsToRemove.contains($0.id) }
+        }
+        rebuildToolCallLocations(from: chatMessages)
+        saveChatState(persistToStorage: true, allowEmpty: true)
+    }
+
+    /// Atomically snapshots and temporarily detaches an undelivered pending prompt context
+    /// before `nonlocal/sync` converges `latestTurn` (TD-9).
+    func detachPendingPromptDeliverySnapshot() -> DetachedPendingDeliverySnapshot? {
+        guard let pending = pendingPromptDelivery else { return nil }
+        pendingPromptDelivery = nil
+
+        var detachedUser: ChatMessage?
+        var detachedStreaming: ChatMessage?
+
+        if let userIdx = chatMessages.firstIndex(where: { $0.id == pending.userMessageId }) {
+            detachedUser = chatMessages.remove(at: userIdx)
+            if userIdx < chatMessages.count {
+                let tailIndex = chatMessages.index(before: chatMessages.endIndex)
+                if tailIndex >= userIdx {
+                    let candidate = chatMessages[tailIndex]
+                    if candidate.role == .assistant,
+                       candidate.isStreaming,
+                       candidate.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       candidate.segments.isEmpty {
+                        detachedStreaming = chatMessages.remove(at: tailIndex)
+                        if streamingMessageId == candidate.id {
+                            streamingMessageId = nil
+                        }
+                    }
+                }
+            }
+        }
+
+        restoreStreamingState(from: chatMessages)
+        rebuildToolCallLocations(from: chatMessages)
+        return DetachedPendingDeliverySnapshot(
+            delivery: pending,
+            userMessage: detachedUser,
+            streamingMessage: detachedStreaming
+        )
+    }
+
+    /// Re-attaches a detached undelivered prompt snapshot as a failed delivery at the tail.
+    /// When `preserveActiveStreaming` is true (`.active` prior turn or pending permissions),
+    /// keeps the existing streaming bubble and permission cards completely intact (TD-9 / DEC-11).
+    func commitDetachedFailedPromptDelivery(
+        _ snapshot: DetachedPendingDeliverySnapshot,
+        errorMessage: String,
+        preserveActiveStreaming: Bool
+    ) {
+        let userMessage = snapshot.userMessage ?? ChatMessage(
+            role: .user,
+            content: snapshot.delivery.promptText,
+            isStreaming: false,
+            images: snapshot.delivery.images.map { ChatImageData(from: $0) }
+        )
+        if !chatMessages.contains(where: { $0.id == userMessage.id }) {
+            chatMessages.append(userMessage)
+        }
+        let errorMsg = ChatMessage(role: .system, content: errorMessage, isStreaming: false, isError: true)
+        chatMessages.append(errorMsg)
+
+        let anchor = computeFailedPromptAnchor(
+            for: userMessage.id,
+            errorMessageId: errorMsg.id,
+            in: chatMessages
+        )
+        nextFailedDeliveryOrder &+= 1
+        failedDeliveriesByMessageId[userMessage.id] = FailedPromptDelivery(
+            userMessageId: userMessage.id,
+            errorMessageId: errorMsg.id,
+            promptText: snapshot.delivery.promptText,
+            images: snapshot.delivery.images,
+            anchor: anchor,
+            createdOrder: nextFailedDeliveryOrder
+        )
+
+        if !preserveActiveStreaming {
+            if let detachedStreamId = snapshot.streamingMessage?.id, streamingMessageId == detachedStreamId {
+                streamingMessageId = nil
+            }
+            hasExplicitActiveTurn = false
+        }
+        rebuildToolCallLocations(from: chatMessages)
+        saveChatState(persistToStorage: true)
+    }
+
+    // MARK: - Pre-Send Auto session/load Isolation (TD-4)
+
+    /// Takes a read-only snapshot of the pending prompt & streaming placeholder without removing them
+    /// from visible `chatMessages`, activates the pre-send replay guard to block `.sessionLoadCompleted`,
+    /// and starts a clean off-screen history replay buffer.
+    func beginPreSendHistoryReplay(pendingUserMessageId: UUID) -> PreSendReplaySnapshot {
+        let pendingUser = chatMessages.first(where: { $0.id == pendingUserMessageId })
+        let pendingStreaming = streamingMessageId.flatMap { sid in
+            chatMessages.first(where: { $0.id == sid })
+        }
+        isPreSendHistoryReplayActive = true
+        pendingPreSendLoadCompletionsToIgnore += 1
+        beginHistoryReplay(preserveExistingMessages: false)
+        return PreSendReplaySnapshot(
+            pendingUserMessage: pendingUser,
+            pendingStreamingMessage: pendingStreaming
+        )
+    }
+
+    /// Commits clean replayed server history + in-place historical failed deliveries + unconditional tail
+    /// append of the pre-send snapshot in a single UI & Core Data update (TD-4).
+    func finishPreSendHistoryReplay(snapshot: PreSendReplaySnapshot) {
+        isPreSendHistoryReplayActive = false
+        let trailing = [snapshot.pendingUserMessage, snapshot.pendingStreamingMessage].compactMap { $0 }
+        finishHistoryReplay(
+            clearRemainingStreaming: false,
+            clearReplayedStreamingBeforeTrailing: true,
+            unconditionalTrailingMessages: trailing
+        )
+        if let streaming = snapshot.pendingStreamingMessage {
+            streamingMessageId = streaming.id
+            hasExplicitActiveTurn = true
+        }
+    }
+
+    /// Aborts a failed pre-send `session/load` without touching visible `chatMessages`, restoring the
+    /// pending streaming ID so `failPendingTurn` cleanly tears down the empty placeholder (TD-4).
+    func abortPreSendHistoryReplay(snapshot: PreSendReplaySnapshot) {
+        isPreSendHistoryReplayActive = false
+        pendingPreSendLoadCompletionsToIgnore = 0
+        discardHistoryReplay()
+        if let streaming = snapshot.pendingStreamingMessage,
+           chatMessages.contains(where: { $0.id == streaming.id }) {
+            streamingMessageId = streaming.id
+            hasExplicitActiveTurn = true
+        }
     }
 
     func restoreFailedDelivery(for userMessageId: UUID) {
@@ -713,6 +976,9 @@ final class ACPSessionViewModel: ObservableObject {
     /// Load chat messages and stop reason from cache or storage.
     func loadChatState(serverId: UUID, sessionId: String, canLoadFromStorage: Bool) {
         hasExplicitActiveTurn = false
+        isPreSendHistoryReplayActive = false
+        pendingPreSendLoadCompletionsToIgnore = 0
+        payloadSizeErrorMessage = nil
         passiveSettler.reset()
         discardHistoryReplay()
         currentServerId = serverId
@@ -774,6 +1040,9 @@ final class ACPSessionViewModel: ObservableObject {
     /// Reset chat state (clear messages and stop reason).
     func resetChatState() {
         hasExplicitActiveTurn = false
+        isPreSendHistoryReplayActive = false
+        pendingPreSendLoadCompletionsToIgnore = 0
+        payloadSizeErrorMessage = nil
         passiveSettler.reset()
         discardHistoryReplay()
         chatMessages = []
@@ -802,6 +1071,7 @@ final class ACPSessionViewModel: ObservableObject {
     func handleStopReason(
         _ reason: String,
         hasUnresolvedToolCalls: Bool = false,
+        unresolvedToolDeadline: Date? = nil,
         notifyList: Bool = true,
         serverId: UUID,
         sessionId: String
@@ -816,7 +1086,8 @@ final class ACPSessionViewModel: ObservableObject {
             passiveSettler.markDeferredStopCompletion(
                 hasUnresolvedToolCalls: true,
                 notifyOnSettle: notifyList,
-                canSchedule: canSchedulePassiveStreamingSettle
+                canSchedule: canSchedulePassiveStreamingSettle,
+                absoluteDeadline: unresolvedToolDeadline
             )
             return
         }
@@ -828,6 +1099,16 @@ final class ACPSessionViewModel: ObservableObject {
 
     /// Handle session load completion.
     func handleSessionLoadCompleted(serverId: UUID, sessionId: String) {
+        if isPreSendHistoryReplayActive {
+            if pendingPreSendLoadCompletionsToIgnore > 0 {
+                pendingPreSendLoadCompletionsToIgnore -= 1
+            }
+            return
+        }
+        if pendingPreSendLoadCompletionsToIgnore > 0 {
+            pendingPreSendLoadCompletionsToIgnore -= 1
+            return
+        }
         if activeReplayMode {
             finishHistoryReplay(clearRemainingStreaming: true)
         } else {

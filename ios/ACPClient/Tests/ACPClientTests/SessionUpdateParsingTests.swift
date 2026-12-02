@@ -152,4 +152,58 @@ final class SessionUpdateParsingTests: XCTestCase {
 
         XCTAssertEqual(ACPSessionUpdateParser.userMessageText(from: update), "Hi")
     }
+
+    // MARK: - V5_TD8_UserImageChunkParsingTests (AC-26)
+
+    func testAC26_UserMessageBlocksSingleObjectImageWithData() {
+        let b64 = "iVBORw0KGgo="
+        let update: [String: ACP.Value] = [
+            "content": .object([
+                "type": .string("image"),
+                "mimeType": .string("image/jpeg"),
+                "data": .string(b64),
+            ]),
+        ]
+
+        let blocks = ACPSessionUpdateParser.userMessageBlocks(from: update)
+        XCTAssertEqual(blocks, [.image(ACPUserImageContent(mimeType: "image/jpeg", data: b64))])
+        XCTAssertEqual(ACPSessionUpdateParser.userMessageImages(from: update).first?.hasData, true)
+    }
+
+    func testAC26_UserMessageBlocksArrayImageWithoutDataEmitsPlaceholderSignal() {
+        let update: [String: ACP.Value] = [
+            "content": .array([
+                .object([
+                    "type": .string("image"),
+                ]),
+            ]),
+        ]
+
+        let blocks = ACPSessionUpdateParser.userMessageBlocks(from: update)
+        XCTAssertEqual(blocks, [.image(ACPUserImageContent(mimeType: nil, data: nil))])
+        XCTAssertEqual(ACPSessionUpdateParser.userMessageImages(from: update).first?.hasData, false)
+    }
+
+    func testAC26_UserMessageBlocksMixedArrayPreservesTextAndImage() {
+        let b64 = "iVBORw0KGgo="
+        let update: [String: ACP.Value] = [
+            "content": .array([
+                .object([
+                    "type": .string("text"),
+                    "text": .string("Look at this"),
+                ]),
+                .object([
+                    "type": .string("image"),
+                    "mimeType": .string("image/png"),
+                    "data": .string(b64),
+                ]),
+            ]),
+        ]
+
+        let blocks = ACPSessionUpdateParser.userMessageBlocks(from: update)
+        XCTAssertEqual(blocks, [
+            .text("Look at this"),
+            .image(ACPUserImageContent(mimeType: "image/png", data: b64)),
+        ])
+    }
 }

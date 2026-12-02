@@ -69,6 +69,15 @@ struct ChatEntryMapper {
                     showsRetryButton: isFailed
                 )
             )
+        } else if message.images.isEmpty && message.hasImagePlaceholder {
+            entries.append(
+                .userText(
+                    messageId: message.id,
+                    text: AppLocalization.localized("[Image]"),
+                    showsRetryButton: isFailed,
+                    isImagePlaceholder: true
+                )
+            )
         }
     }
 

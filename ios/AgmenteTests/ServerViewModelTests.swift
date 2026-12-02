@@ -1,4 +1,6 @@
 import XCTest
+import ImageIO
+import UniformTypeIdentifiers
 import ACP
 import ACPClient
 @testable import Agmente
@@ -879,5 +881,431 @@ final class ServerViewModelTests: XCTestCase {
 
         // Verify session is now materialized
         XCTAssertTrue(manager.isSessionMaterialized("orphaned-session-1"))
+    }
+
+    // MARK: - V5_TD7_ImageCompressionAndPayloadGateTests (AC-18 ~ AC-22)
+
+    private func makeHighEntropyCGImage(width: Int, height: Int, withAlpha: Bool) throws -> CGImage {
+        let bytesPerPixel = 4
+        let bytesPerRow = width * bytesPerPixel
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        var state: UInt64 = 0x9E3779B97F4A7C15 ^ UInt64(width &* 31 &+ height)
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            pixels[i] = UInt8((state >> 24) & 0xFF)
+            pixels[i + 1] = UInt8((state >> 32) & 0xFF)
+            pixels[i + 2] = UInt8((state >> 40) & 0xFF)
+            pixels[i + 3] = withAlpha ? UInt8(128 + ((state >> 48) & 0x7F)) : 255
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo: CGBitmapInfo = withAlpha
+            ? CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+            : CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        return try XCTUnwrap(
+            CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+        )
+    }
+
+    private func encodeImageData(
+        _ cgImage: CGImage,
+        utType: UTType,
+        exifOrientation: Int? = nil
+    ) throws -> Data {
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(
+            CGImageDestinationCreateWithData(data, utType.identifier as CFString, 1, nil)
+        )
+        var properties: [CFString: Any] = [:]
+        if let exifOrientation {
+            properties[kCGImagePropertyOrientation] = exifOrientation
+        }
+        CGImageDestinationAddImage(destination, cgImage, properties.isEmpty ? nil : properties as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return data as Data
+    }
+
+    private func decodePixelSize(fromBase64 base64: String) throws -> (width: Int, height: Int, data: Data) {
+        let raw = try XCTUnwrap(Data(base64Encoded: base64))
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(raw as CFData, nil))
+        let cg = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        return (cg.width, cg.height, raw)
+    }
+
+    func testAC18_ImageProcessorDownscalesHighEntropyInputsTo1xJPEG08AndNormalizesEXIF() throws {
+        XCTAssertEqual(ImageProcessor.maxDimension, 1600)
+        XCTAssertEqual(ImageProcessor.jpegQuality, 0.8, accuracy: 0.0001)
+        XCTAssertEqual(ImageProcessor.maxAttachments, 5)
+
+        // 1. 1290x2796px RGBA PNG raw Data
+        let portraitCG = try makeHighEntropyCGImage(width: 1290, height: 2796, withAlpha: true)
+        let portraitPNG = try encodeImageData(portraitCG, utType: .png)
+        let out1 = try XCTUnwrap(ImageProcessor.processImageData(portraitPNG))
+
+        // 2. 3840x2160px 4K landscape PNG raw Data
+        let fourKCG = try makeHighEntropyCGImage(width: 3840, height: 2160, withAlpha: false)
+        let fourKPNG = try encodeImageData(fourKCG, utType: .png)
+        let out2 = try XCTUnwrap(ImageProcessor.processImageData(fourKPNG))
+
+        // 3. 2400x1200px with EXIF orientation 6 (.right, 90deg rotation -> oriented height > width)
+        let rotatedCG = try makeHighEntropyCGImage(width: 2400, height: 1200, withAlpha: false)
+        let rotatedJPEG = try encodeImageData(rotatedCG, utType: .jpeg, exifOrientation: 6)
+        let out3 = try XCTUnwrap(ImageProcessor.processImageData(rotatedJPEG))
+
+        // 4. @3x UIImage with real pixels 1290x2796px
+        let uiImage3x = UIImage(cgImage: portraitCG, scale: 3.0, orientation: .up)
+        let out4 = try XCTUnwrap(ImageProcessor.processImage(uiImage3x))
+
+        for (label, att) in [("alpha-1290x2796", out1), ("4k-3840x2160", out2), ("exif-rot", out3), ("uiimage-3x", out4)] {
+            XCTAssertEqual(att.mimeType, "image/jpeg", "\(label): must output image/jpeg")
+            XCTAssertEqual(att.image.scale, 1.0, accuracy: 0.001, "\(label): must lock @1x scale")
+            let decoded = try decodePixelSize(fromBase64: att.base64Data)
+            XCTAssertLessThanOrEqual(max(decoded.width, decoded.height), 1600, "\(label): longest real pixel side <= 1600")
+            let reencoded08 = try XCTUnwrap(att.image.jpegData(compressionQuality: 0.8))
+            XCTAssertEqual(decoded.data, reencoded08, "\(label): must encode at exact jpegQuality 0.8")
+            let losslessPNG = try XCTUnwrap(att.image.pngData())
+            XCTAssertLessThan(decoded.data.count * 2, losslessPNG.count, "\(label): JPEG must be < 1/2 lossless PNG bytes")
+        }
+
+        // 4K 16:9 exact proportional downscale check: 1600x900 ± 1px
+        let fourKDecoded = try decodePixelSize(fromBase64: out2.base64Data)
+        XCTAssertLessThanOrEqual(abs(fourKDecoded.width - 1600), 1)
+        XCTAssertLessThanOrEqual(abs(fourKDecoded.height - 900), 1)
+
+        // EXIF 90deg rotation normalized -> width < height
+        let rotDecoded = try decodePixelSize(fromBase64: out3.base64Data)
+        XCTAssertLessThan(rotDecoded.width, rotDecoded.height, "EXIF orientation 6 must normalize to portrait (width < height)")
+        XCTAssertLessThanOrEqual(abs(rotDecoded.height - 1600), 1)
+        XCTAssertLessThanOrEqual(abs(rotDecoded.width - 800), 1)
+    }
+
+    func testAC19_ImageProcessorNeverUpscalesSmallImagesAcrossBothEntryPoints() throws {
+        let smallCG = try makeHighEntropyCGImage(width: 400, height: 300, withAlpha: false)
+        let smallData = try encodeImageData(smallCG, utType: .png)
+        let smallUIImage3x = UIImage(cgImage: smallCG, scale: 3.0, orientation: .up)
+
+        let fromData = try XCTUnwrap(ImageProcessor.processImageData(smallData))
+        let fromUIImage = try XCTUnwrap(ImageProcessor.processImage(smallUIImage3x))
+
+        for (label, att) in [("data", fromData), ("uiimage-3x", fromUIImage)] {
+            XCTAssertEqual(att.mimeType, "image/jpeg", "\(label)")
+            XCTAssertEqual(att.image.scale, 1.0, accuracy: 0.001, "\(label)")
+            let decoded = try decodePixelSize(fromBase64: att.base64Data)
+            XCTAssertEqual(decoded.width, 400, "\(label): must preserve exact 400px width without upscaling")
+            XCTAssertEqual(decoded.height, 300, "\(label): must preserve exact 300px height without upscaling")
+        }
+    }
+
+    private func makeDummyAttachment(base64ByteCount: Int) -> ImageAttachment {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let img = UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2), format: format).image { ctx in
+            UIColor.blue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        }
+        return ImageAttachment(
+            id: UUID(),
+            image: img,
+            mimeType: "image/jpeg",
+            base64Data: String(repeating: "A", count: base64ByteCount),
+            originalSize: base64ByteCount
+        )
+    }
+
+    func testAC20_PreSend12MBGateRejectsOverLimitSynchronouslyPreservingDraftAndZeroSend() async throws {
+        XCTAssertEqual(ImageProcessor.maxPromptPayloadBytes, 12_582_912)
+        XCTAssertEqual(ImageProcessor.fixedJsonEnvelopeOverheadBytes, 1024)
+
+        let connection = RecordingWebSocketConnection()
+        let client = ACPClient(
+            configuration: .init(endpoint: URL(string: "ws://localhost:1234")!, pingInterval: nil),
+            socketProvider: RecordingWebSocketProvider(connection: connection)
+        )
+        let service = ACPService(client: client)
+        try await service.connect()
+
+        let suite = "TD7_AC20.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let manager = ACPClientManager(defaults: defaults, shouldStartNetworkMonitoring: false)
+        manager.setServiceForTesting(service)
+        manager.markSessionMaterialized("sess-ac20")
+
+        let storage = SessionStorage.inMemory()
+        let serverId = UUID()
+        storage.saveServer(makeStoredServer(id: serverId))
+        let serverVM = ServerViewModel(
+            id: serverId,
+            name: "Local",
+            scheme: "ws",
+            host: "localhost:1234",
+            token: "",
+            workingDirectory: "/tmp",
+            connectionManager: manager,
+            getService: { manager.service },
+            append: { _ in },
+            logWire: { _, _ in },
+            cacheDelegate: TestCacheDelegate(),
+            storage: storage
+        )
+        serverVM.updateAgentInfo(AgentProfile(
+            id: nil, name: "test", title: "Test", version: "1.0", description: nil, modes: [],
+            capabilities: AgentCapabilityState(loadSession: true, promptCapabilities: .init(image: true))
+        ))
+        serverVM.setActiveSession("sess-ac20")
+        let sessionVM = try XCTUnwrap(serverVM.currentSessionViewModel)
+
+        let expectedAlert = AppLocalization.localized(
+            "Message and images exceed the 12 MB size limit. Please remove some images and try again."
+        )
+
+        // Group 1: Multi-image accumulation == 12,582,913 bytes (12 MB + 1B)
+        let text1 = "Hi" // 2 bytes
+        let remaining1 = ImageProcessor.maxPromptPayloadBytes + 1 - ImageProcessor.fixedJsonEnvelopeOverheadBytes - text1.utf8.count
+        let img1a = makeDummyAttachment(base64ByteCount: remaining1 / 2)
+        let img1b = makeDummyAttachment(base64ByteCount: remaining1 - remaining1 / 2)
+        XCTAssertEqual(ImageProcessor.estimatedPromptPayloadBytes(text: text1, images: [img1a, img1b]), 12_582_913)
+
+        sessionVM.promptText = text1
+        sessionVM.replaceAttachments([img1a, img1b])
+        let accepted1 = serverVM.submitPrompt(promptText: text1, images: [img1a, img1b])
+        XCTAssertFalse(accepted1, "AC-20: multi-image 12MB+1B must synchronously return false")
+        XCTAssertEqual(sessionVM.promptText, text1, "AC-20: draft text must be preserved")
+        XCTAssertEqual(sessionVM.attachedImages.count, 2, "AC-20: attached images must be preserved")
+        XCTAssertEqual(sessionVM.chatMessages.count, 0, "AC-20: chatMessages must gain 0 entries")
+        XCTAssertEqual(sessionVM.payloadSizeErrorMessage, expectedAlert)
+
+        // Group 2: Single image + long text == 12,582,913 bytes (12 MB + 1B)
+        let longText = String(repeating: "x", count: 50_000)
+        let remaining2 = ImageProcessor.maxPromptPayloadBytes + 1 - ImageProcessor.fixedJsonEnvelopeOverheadBytes - longText.utf8.count
+        let img2 = makeDummyAttachment(base64ByteCount: remaining2)
+        XCTAssertEqual(ImageProcessor.estimatedPromptPayloadBytes(text: longText, images: [img2]), 12_582_913)
+
+        sessionVM.promptText = longText
+        sessionVM.replaceAttachments([img2])
+        let accepted2 = serverVM.submitPrompt(promptText: longText, images: [img2])
+        XCTAssertFalse(accepted2, "AC-20: single image + long text 12MB+1B must synchronously return false")
+        XCTAssertEqual(sessionVM.promptText, longText)
+        XCTAssertEqual(sessionVM.attachedImages.count, 1)
+        XCTAssertEqual(sessionVM.chatMessages.count, 0)
+        XCTAssertEqual(sessionVM.payloadSizeErrorMessage, expectedAlert)
+
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(
+            sentRequests(connection: connection).filter { ($0["method"] as? String) == "session/prompt" }.count,
+            0,
+            "AC-20: sendPrompt must be called 0 times"
+        )
+        await service.disconnect()
+    }
+
+    func testAC21_PreSend12MBGateAllowsExactUpperBound12582912Bytes() async throws {
+        let connection = RecordingWebSocketConnection()
+        let client = ACPClient(
+            configuration: .init(endpoint: URL(string: "ws://localhost:1234")!, pingInterval: nil),
+            socketProvider: RecordingWebSocketProvider(connection: connection)
+        )
+        let service = ACPService(client: client)
+        try await service.connect()
+
+        let suite = "TD7_AC21.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let manager = ACPClientManager(defaults: defaults, shouldStartNetworkMonitoring: false)
+        manager.setServiceForTesting(service)
+        Task {
+            if let initReq = await self.waitForSentRequest(connection: connection, method: "initialize"),
+               let initId = initReq["id"] as? Int {
+                try? self.enqueueResponse(id: initId, result: .object([
+                    "protocolVersion": .int(1),
+                    "agentCapabilities": .object([
+                        "loadSession": .bool(true),
+                        "promptCapabilities": .object(["image": .bool(true)]),
+                    ]),
+                ]), on: connection)
+            }
+        }
+        let initOk = await manager.initializeAndWait(payload: ACPInitializationPayload(protocolVersion: 1, clientName: "Agmente iOS", clientVersion: "0.1.0", clientCapabilities: [:]))
+        XCTAssertTrue(initOk)
+        manager.markSessionMaterialized("sess-ac21")
+
+        let storage = SessionStorage.inMemory()
+        let serverId = UUID()
+        storage.saveServer(makeStoredServer(id: serverId))
+        let serverVM = ServerViewModel(
+            id: serverId,
+            name: "Local",
+            scheme: "ws",
+            host: "localhost:1234",
+            token: "",
+            workingDirectory: "/tmp",
+            connectionManager: manager,
+            getService: { manager.service },
+            append: { _ in },
+            logWire: { _, _ in },
+            cacheDelegate: TestCacheDelegate(),
+            storage: storage
+        )
+        serverVM.updateAgentInfo(AgentProfile(
+            id: nil, name: "test", title: "Test", version: "1.0", description: nil, modes: [],
+            capabilities: AgentCapabilityState(loadSession: true, promptCapabilities: .init(image: true))
+        ))
+        serverVM.setActiveSession("sess-ac21")
+        let sessionVM = try XCTUnwrap(serverVM.currentSessionViewModel)
+
+        let text = "ok" // 2 bytes
+        let exactImgBytes = ImageProcessor.maxPromptPayloadBytes - ImageProcessor.fixedJsonEnvelopeOverheadBytes - text.utf8.count
+        let img = makeDummyAttachment(base64ByteCount: exactImgBytes)
+        XCTAssertEqual(ImageProcessor.estimatedPromptPayloadBytes(text: text, images: [img]), 12_582_912)
+
+        let accepted = serverVM.submitPrompt(promptText: text, images: [img])
+        XCTAssertTrue(accepted, "AC-21: exact 12,582,912B boundary must synchronously return true")
+        XCTAssertNil(sessionVM.payloadSizeErrorMessage)
+
+        let promptReq = await waitForSentRequest(connection: connection, method: "session/prompt")
+        XCTAssertNotNil(promptReq, "AC-21: async sendPrompt must fire once")
+        if let promptId = promptReq?["id"] as? Int {
+            try enqueueResponse(id: promptId, result: .object(["stopReason": .string("end_turn")]), on: connection)
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(
+            sentRequests(connection: connection).filter { ($0["method"] as? String) == "session/prompt" }.count,
+            1
+        )
+        await service.disconnect()
+    }
+
+    func testAC22_Close1009ClearsClientTurnIdShowsDedicatedLimitErrorAndPreventsReconnectDoubleError() async throws {
+        let suite = "TD7_AC22.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let storage = SessionStorage.inMemory()
+        let conn1 = RecordingWebSocketConnection()
+        let conn2 = RecordingWebSocketConnection()
+        var nextIndex = 0
+        final class QueueProvider: WebSocketProviding, @unchecked Sendable {
+            private let lock = NSLock()
+            private let items: [RecordingWebSocketConnection]
+            private var idx = 0
+            init(_ items: [RecordingWebSocketConnection]) { self.items = items }
+            func makeConnection(url: URL) -> WebSocketConnection {
+                lock.lock()
+                defer { lock.unlock() }
+                let c = items[min(idx, items.count - 1)]
+                idx += 1
+                return c
+            }
+        }
+        let provider = QueueProvider([conn1, conn2])
+
+        let appVM = AppViewModel(
+            storage: storage,
+            defaults: defaults,
+            defaultSlotServiceFactory: { config, encoder in
+                let client = ACPClient(configuration: config, socketProvider: provider, logger: NoOpLogger(), encoder: encoder)
+                return ACPService(client: client)
+            },
+            shouldStartNetworkMonitoring: false,
+            shouldConnectOnStartup: false
+        )
+        appVM.addServer(name: "S1009", scheme: "ws", host: "127.0.0.1:18222", token: "tok", workingDirectory: "/tmp")
+        let serverId = try XCTUnwrap(appVM.selectedServerId)
+        let serverVM = try XCTUnwrap(appVM.serverViewModels[serverId])
+
+        let client1 = ACPClient(
+            configuration: .init(endpoint: URL(string: "ws://127.0.0.1:18222")!, pingInterval: nil),
+            socketProvider: RecordingWebSocketProvider(connection: conn1)
+        )
+        let service1 = ACPService(client: client1)
+        try await service1.connect()
+        appVM.setServiceForTesting(service1, for: serverId)
+        Task {
+            if let initReq = await self.waitForSentRequest(connection: conn1, method: "initialize"),
+               let initId = initReq["id"] as? Int {
+                try? self.enqueueResponse(id: initId, result: .object([
+                    "protocolVersion": .int(1),
+                    "agentCapabilities": .object([
+                        "loadSession": .bool(true),
+                        "promptCapabilities": .object(["image": .bool(true)]),
+                    ]),
+                ]), on: conn1)
+            }
+        }
+        let initOk = await appVM.initializeAndWait()
+        XCTAssertTrue(initOk)
+        serverVM.updateAgentInfo(AgentProfile(
+            id: nil, name: "test", title: "Test", version: "1.0", description: nil, modes: [],
+            capabilities: AgentCapabilityState(loadSession: true, promptCapabilities: .init(image: true))
+        ))
+        appVM.slotConnectionManager(for: serverId).markSessionMaterialized("sess-1009")
+        serverVM.setActiveSession("sess-1009")
+        let sessionVM = try XCTUnwrap(serverVM.currentSessionViewModel)
+
+        let accepted = serverVM.submitPrompt(promptText: "Large payload", images: [])
+        XCTAssertTrue(accepted)
+        _ = await waitForSentRequest(connection: conn1, method: "session/prompt")
+
+        // Simulate WebSocket 1009 close frame from server
+        conn1.enqueue(.closed(WebSocketCloseReason(code: 1009, reason: "Message too big")))
+
+        let expected1009Message = AppLocalization.localized(
+            "Message exceeded the server size limit. Please remove some images and try again."
+        )
+        for _ in 0..<100 {
+            if !sessionVM.failedDeliveriesByMessageId.isEmpty { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        XCTAssertNil(appVM.syncCoordinator.pendingClientTurnIds[serverId]?["sess-1009"], "AC-22: pendingClientTurnId must be cleared immediately on 1009")
+        XCTAssertEqual(sessionVM.failedDeliveriesByMessageId.count, 1)
+        let errorBubblesBeforeReconnect = sessionVM.chatMessages.filter { $0.role == .system && $0.isError }
+        XCTAssertEqual(errorBubblesBeforeReconnect.count, 1)
+        XCTAssertEqual(errorBubblesBeforeReconnect.first?.content, expected1009Message)
+
+        // Simulate reconnect + nonlocal/sync without that clientTurnId -> must NOT append a second generic disconnect error
+        let client2 = ACPClient(
+            configuration: .init(endpoint: URL(string: "ws://127.0.0.1:18222")!, pingInterval: nil),
+            socketProvider: RecordingWebSocketProvider(connection: conn2)
+        )
+        let service2 = ACPService(client: client2)
+        try await service2.connect()
+        appVM.setServiceForTesting(service2, for: serverId)
+        _ = appVM.beginInitialSyncIfNeeded(for: serverId)
+        let syncReqRaw = await waitForSentRequest(connection: conn2, method: NonlocalMethods.sessionSync)
+        let syncReq = try XCTUnwrap(syncReqRaw)
+        if let syncId = syncReq["id"] as? Int {
+            try enqueueResponse(id: syncId, result: .object([
+                "instanceId": .string("inst-1009"),
+                "materializedSessionIds": .array([.string("sess-1009")]),
+                "sessions": .array([
+                    .object([
+                        "sessionId": .string("sess-1009"),
+                    ])
+                ])
+            ]), on: conn2)
+        }
+        await appVM.awaitInitialSyncIfNeeded(for: serverId)
+
+        let errorBubblesAfterReconnect = sessionVM.chatMessages.filter { $0.role == .system && $0.isError }
+        XCTAssertEqual(errorBubblesAfterReconnect.count, 1, "AC-22: reconnect nonlocal/sync must not emit a duplicate generic disconnect error")
+        XCTAssertEqual(errorBubblesAfterReconnect.first?.content, expected1009Message)
+        _ = nextIndex
+        await service2.disconnect()
     }
 }

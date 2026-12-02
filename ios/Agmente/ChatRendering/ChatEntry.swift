@@ -23,6 +23,7 @@ struct ChatEntry: Identifiable, Hashable {
     let fileChanges: [FileChangeSummaryItem]
     let isStreaming: Bool
     let showsRetryButton: Bool
+    let isImagePlaceholder: Bool
     let messageId: UUID
     let contentHash: Int
 
@@ -35,6 +36,7 @@ struct ChatEntry: Identifiable, Hashable {
         fileChanges: [FileChangeSummaryItem] = [],
         isStreaming: Bool = false,
         showsRetryButton: Bool = false,
+        isImagePlaceholder: Bool = false,
         messageId: UUID,
         contentHash: Int
     ) {
@@ -46,18 +48,25 @@ struct ChatEntry: Identifiable, Hashable {
         self.fileChanges = fileChanges
         self.isStreaming = isStreaming
         self.showsRetryButton = showsRetryButton
+        self.isImagePlaceholder = isImagePlaceholder
         self.messageId = messageId
         self.contentHash = contentHash
     }
 
-    static func userText(messageId: UUID, text: String, showsRetryButton: Bool = false) -> ChatEntry {
+    static func userText(
+        messageId: UUID,
+        text: String,
+        showsRetryButton: Bool = false,
+        isImagePlaceholder: Bool = false
+    ) -> ChatEntry {
         ChatEntry(
             id: "message.\(messageId.uuidString).userText",
             kind: .userText,
             text: text,
             showsRetryButton: showsRetryButton,
+            isImagePlaceholder: isImagePlaceholder,
             messageId: messageId,
-            contentHash: (text + ".\(showsRetryButton)").hashValue
+            contentHash: (text + ".\(showsRetryButton).\(isImagePlaceholder)").hashValue
         )
     }
 
@@ -210,6 +219,7 @@ struct ChatEntry: Identifiable, Hashable {
             fileChanges: fileChanges,
             isStreaming: isStreaming,
             showsRetryButton: showsRetryButton,
+            isImagePlaceholder: isImagePlaceholder,
             messageId: messageId,
             contentHash: contentHash ^ salt
         )

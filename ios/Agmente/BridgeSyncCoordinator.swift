@@ -39,6 +39,7 @@ final class BridgeSyncCoordinator {
     var onSyncSucceeded: (UUID, ACPService) -> Void = { _, _ in }
     var onProtocolIncompatible: (UUID, String) -> Void = { _, _ in }
     var onChange: () -> Void = {}
+    var nowProvider: () -> Date = { Date() }
 
     deinit {
         for state in syncStateByServer.values {
@@ -256,6 +257,13 @@ final class BridgeSyncCoordinator {
                 serverVM.markNonlocalSyncCompleted()
                 serverVM.reconcileDeferredPruneAfterSync()
             }
+            // SH-3: Clear initialSyncTask & activeSyncServiceObjectId before onSyncSucceeded
+            // so hasInitialSyncPending(for:) returns false inside releaseBusinessRPCsAfterSync.
+            if syncStateByServer[serverId]?.initialSyncGeneration == generation {
+                syncStateByServer[serverId]?.initialSyncTask = nil
+                syncStateByServer[serverId]?.activeSyncServiceObjectId = nil
+                syncStateByServer[serverId]?.syncedServiceObjectId = serviceObjId
+            }
             onSyncSucceeded(serverId, service)
             onChange()
         } catch {
@@ -335,16 +343,33 @@ final class BridgeSyncCoordinator {
         guard let updateSessionId = ACPSessionUpdateHandler.sessionId(from: params),
               !updateSessionId.isEmpty else { return }
 
-        if let incomingSeq = NonlocalSessionSyncParser.parseSeq(from: params),
-           let progress = appliedTurnProgress[serverId]?[updateSessionId] {
-            if let incomingTurnId = NonlocalSessionSyncParser.parseTurnId(from: params),
-               incomingTurnId != progress.turnId {
-                clearAppliedTurnProgress(serverId: serverId, sessionId: updateSessionId)
-            } else {
-                if incomingSeq <= progress.lastSeq {
-                    return
+        if let incomingSeq = NonlocalSessionSyncParser.parseSeq(from: params) {
+            let incomingTurnId = NonlocalSessionSyncParser.parseTurnId(from: params)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let validTurnId = (incomingTurnId?.isEmpty == false) ? incomingTurnId : nil
+
+            if let progress = appliedTurnProgress[serverId]?[updateSessionId] {
+                if let turnId = validTurnId, turnId != progress.turnId {
+                    // TD-10: Turn switch immediately overwrites progress to new (turnId, incomingSeq).
+                    appliedTurnProgress[serverId, default: [:]][updateSessionId] = (
+                        turnId: turnId,
+                        lastSeq: incomingSeq
+                    )
+                } else {
+                    if incomingSeq <= progress.lastSeq {
+                        return
+                    }
+                    appliedTurnProgress[serverId, default: [:]][updateSessionId] = (
+                        turnId: progress.turnId,
+                        lastSeq: incomingSeq
+                    )
                 }
-                appliedTurnProgress[serverId, default: [:]][updateSessionId] = (turnId: progress.turnId, lastSeq: incomingSeq)
+            } else if let turnId = validTurnId {
+                // TD-10: Initialize progress on the very first live event carrying valid (turnId, seq).
+                appliedTurnProgress[serverId, default: [:]][updateSessionId] = (
+                    turnId: turnId,
+                    lastSeq: incomingSeq
+                )
             }
         }
 
@@ -497,19 +522,17 @@ final class BridgeSyncCoordinator {
             }
 
             let pendingClientId = pendingClientTurnIds[serverId]?[snap.sessionId]
-
-            if let pendingClientId, snap.latestTurn?.clientTurnId != pendingClientId {
+            let isUndeliveredPending = (pendingClientId != nil && snap.latestTurn?.clientTurnId != pendingClientId)
+            var effectivePendingClientId = pendingClientId
+            if isUndeliveredPending {
+                // TD-9: Clear undelivered pendingClientId and do NOT early-continue;
+                // detach the pending prompt snapshot so latestTurn recovery proceeds cleanly across all 5 branches.
                 pendingClientTurnIds[serverId]?.removeValue(forKey: snap.sessionId)
-                onFailPendingTurn(
-                    "Message was not delivered before disconnect. Please try again.",
-                    serverId,
-                    snap.sessionId
-                )
-                continue
+                effectivePendingClientId = nil
             }
 
             let hasExistingMemory = hadInMemorySessionIds.contains(snap.sessionId)
-            guard snap.latestTurn != nil || hasExistingMemory else {
+            guard snap.latestTurn != nil || hasExistingMemory || isUndeliveredPending else {
                 continue
             }
 
@@ -520,6 +543,35 @@ final class BridgeSyncCoordinator {
             let vm = serverVM.sessionViewModel(for: snap.sessionId)
             if !hasExistingMemory && (existingVM == nil || vm.chatMessages.isEmpty) {
                 vm.loadChatState(serverId: serverId, sessionId: snap.sessionId, canLoadFromStorage: true)
+            }
+
+            // TD-9: Atomically snapshot & detach undelivered prompt BEFORE converging latestTurn.
+            let detachedUndelivered: DetachedPendingDeliverySnapshot? = isUndeliveredPending
+                ? vm.detachPendingPromptDeliverySnapshot()
+                : nil
+            let undeliveredErrorMessage = "Message was not delivered before disconnect. Please try again."
+
+            func commitUndeliveredIfNeeded(preserveActiveStreaming: Bool) {
+                guard isUndeliveredPending else { return }
+                if let detached = detachedUndelivered {
+                    vm.commitDetachedFailedPromptDelivery(
+                        detached,
+                        errorMessage: undeliveredErrorMessage,
+                        preserveActiveStreaming: preserveActiveStreaming
+                    )
+                    if !preserveActiveStreaming, snap.latestTurn == nil {
+                        serverVM.handleTurnPausedOrEnded(
+                            sessionId: snap.sessionId,
+                            reasonCancelled: false,
+                            isError: true,
+                            requiresUserAction: false
+                        )
+                    }
+                } else if preserveActiveStreaming {
+                    vm.addSystemErrorMessage(undeliveredErrorMessage)
+                } else {
+                    onFailPendingTurn(undeliveredErrorMessage, serverId, snap.sessionId)
+                }
             }
 
             if let modes = snap.modes, !modes.isEmpty {
@@ -542,6 +594,7 @@ final class BridgeSyncCoordinator {
             guard let turn = snap.latestTurn else {
                 vm.reconcilePendingPermissions(validRequestIds: [])
                 clearAppliedTurnProgress(serverId: serverId, sessionId: snap.sessionId)
+                commitUndeliveredIfNeeded(preserveActiveStreaming: false)
                 continue
             }
             recoveredTurnSessionIds.insert(snap.sessionId)
@@ -554,10 +607,39 @@ final class BridgeSyncCoordinator {
             let prevProgress = appliedTurnProgress[serverId]?[snap.sessionId]
             let knownSeq = (prevProgress?.turnId == turn.turnId) ? prevProgress!.lastSeq : 0
 
+            // TD-6: Compute quiet-elapsed convergence & absolute deadline BEFORE the finalized fast-path guard.
+            let activeToolSeconds = vm.passiveActiveToolSeconds
+            let rawHasUnresolvedToolCalls = (turn.hasUnresolvedToolCalls == true)
+            let effectiveHasUnresolvedToolCalls: Bool
+            let unresolvedToolDeadline: Date?
+            if rawHasUnresolvedToolCalls {
+                if let lastActivityDate = snap.lastActivityDate {
+                    let elapsed = nowProvider().timeIntervalSince(lastActivityDate)
+                    if elapsed >= activeToolSeconds {
+                        effectiveHasUnresolvedToolCalls = false
+                        unresolvedToolDeadline = nil
+                    } else if elapsed >= 0 {
+                        effectiveHasUnresolvedToolCalls = true
+                        unresolvedToolDeadline = lastActivityDate.addingTimeInterval(activeToolSeconds)
+                    } else {
+                        // Clock skew (elapsed < 0): safe fallback to full activeToolNs.
+                        effectiveHasUnresolvedToolCalls = true
+                        unresolvedToolDeadline = nil
+                    }
+                } else {
+                    // Missing lastActivityDate: safe fallback to full activeToolNs.
+                    effectiveHasUnresolvedToolCalls = true
+                    unresolvedToolDeadline = nil
+                }
+            } else {
+                effectiveHasUnresolvedToolCalls = false
+                unresolvedToolDeadline = nil
+            }
+
             if turn.status != .active,
-               pendingClientId == nil,
+               effectivePendingClientId == nil,
                !vm.isStreaming,
-               turn.hasUnresolvedToolCalls != true,
+               !effectiveHasUnresolvedToolCalls,
                (alreadyFinalizedSyncTurn || alreadyFinalizedClientTurn || isTurnAlreadyFinalized(vm: vm, turn: turn)) {
                 completedSyncTurnIds[serverId, default: [:]][snap.sessionId, default: []].insert(turn.turnId)
                 if let ctid = turn.clientTurnId {
@@ -568,7 +650,18 @@ final class BridgeSyncCoordinator {
                     lastSeq: max(knownSeq, turn.lastSeq)
                 )
                 nonActiveSyncedTurns.append((sessionId: snap.sessionId, turnId: turn.turnId))
+                commitUndeliveredIfNeeded(preserveActiveStreaming: false)
                 continue
+            }
+
+            // TD-9: If detaching an undelivered prompt left a partially received prior assistant
+            // message non-streaming, re-bind streaming to it before deduplicating & applying deltas
+            // so the remaining chunks append onto A1 instead of creating a duplicate bubble.
+            if detachedUndelivered != nil,
+               vm.currentStreamingAssistantMessageId() == nil,
+               let tailAssistant = lastNonFailedMessage(in: vm),
+               tailAssistant.role == .assistant {
+                vm.bindStreamingAssistantMessage(to: tailAssistant.id)
             }
 
             let sortedEvents = turn.events.sorted { $0.seq < $1.seq }
@@ -602,10 +695,11 @@ final class BridgeSyncCoordinator {
                 serverActivityDate: snap.lastActivityDate
             )
             let notifyList = !(suppressHistoricalUnread || isCovered)
+            let hasPendingPermissions = !turn.pendingPermissions.isEmpty || vm.hasPendingUserAction
 
             switch turn.status {
             case .active:
-                if let pendingClientId, turn.clientTurnId == pendingClientId {
+                if let effectivePendingClientId, turn.clientTurnId == effectivePendingClientId {
                     vm.clearPendingPromptDelivery()
                 }
                 vm.markExplicitActiveTurn()
@@ -613,8 +707,9 @@ final class BridgeSyncCoordinator {
                 if let activityDate = snap.lastActivityDate {
                     serverVM.recordServerUpdatedAt(activityDate, for: snap.sessionId)
                 }
+                commitUndeliveredIfNeeded(preserveActiveStreaming: true)
             case .completed:
-                if let pendingClientId, turn.clientTurnId == pendingClientId {
+                if let effectivePendingClientId, turn.clientTurnId == effectivePendingClientId {
                     vm.clearPendingPromptDelivery()
                 }
                 pendingClientTurnIds[serverId]?.removeValue(forKey: snap.sessionId)
@@ -624,7 +719,8 @@ final class BridgeSyncCoordinator {
                 }
                 vm.handleStopReason(
                     turn.stopReason ?? "end_turn",
-                    hasUnresolvedToolCalls: turn.hasUnresolvedToolCalls ?? false,
+                    hasUnresolvedToolCalls: effectiveHasUnresolvedToolCalls,
+                    unresolvedToolDeadline: unresolvedToolDeadline,
                     notifyList: notifyList,
                     serverId: serverId,
                     sessionId: snap.sessionId
@@ -632,6 +728,7 @@ final class BridgeSyncCoordinator {
                 if let activityDate = snap.lastActivityDate, !notifyList {
                     serverVM.recordServerUpdatedAt(activityDate, for: snap.sessionId)
                 }
+                commitUndeliveredIfNeeded(preserveActiveStreaming: hasPendingPermissions)
             case .error:
                 pendingClientTurnIds[serverId]?.removeValue(forKey: snap.sessionId)
                 completedSyncTurnIds[serverId, default: [:]][snap.sessionId, default: []].insert(turn.turnId)
@@ -647,6 +744,7 @@ final class BridgeSyncCoordinator {
                 if let activityDate = snap.lastActivityDate, !notifyList {
                     serverVM.recordServerUpdatedAt(activityDate, for: snap.sessionId)
                 }
+                commitUndeliveredIfNeeded(preserveActiveStreaming: hasPendingPermissions)
             }
         }
 
@@ -680,21 +778,39 @@ final class BridgeSyncCoordinator {
         return nonActiveSyncedTurns
     }
 
+    private func lastNonFailedMessage(in vm: ACPSessionViewModel) -> ChatMessage? {
+        var skipIds = vm.failedDeliveryMessageIds
+        for record in vm.failedDeliveriesByMessageId.values {
+            if let errId = record.errorMessageId {
+                skipIds.insert(errId)
+            }
+        }
+        if let pendingId = vm.pendingPromptDelivery?.userMessageId {
+            skipIds.insert(pendingId)
+        }
+        return vm.chatMessages.reversed().first { msg in
+            if skipIds.contains(msg.id) { return false }
+            if msg.role == .assistant && msg.isStreaming && msg.content.isEmpty && msg.segments.isEmpty {
+                return false
+            }
+            return true
+        }
+    }
+
     private func isTurnAlreadyFinalized(vm: ACPSessionViewModel, turn: NonlocalTurnSnapshot) -> Bool {
-        guard let lastMsg = vm.chatMessages.last else { return false }
+        guard let lastMsg = lastNonFailedMessage(in: vm) else { return false }
         if lastMsg.role == .user { return false }
         if turn.status == .error && lastMsg.role == .system && lastMsg.isError {
             return true
         }
         guard lastMsg.role == .assistant, !lastMsg.isStreaming else { return false }
         let chunkText = turn.events.compactMap { event -> String? in
-            guard let update = event.params.objectValue?["update"]?.objectValue,
-                  update["sessionUpdate"]?.stringValue == "agent_message_chunk",
-                  let content = update["content"]?.objectValue,
-                  content["type"]?.stringValue == "text" else {
+            let parsed = ACPSessionUpdateParser.parse(params: event.params)
+            guard parsed.kind == "agent_message_chunk" else {
                 return nil
             }
-            return content["text"]?.stringValue
+            let text = ACPSessionUpdateParser.extractText(from: parsed.update)
+            return text.isEmpty ? nil : text
         }.joined()
         if chunkText.isEmpty {
             return !lastMsg.content.isEmpty || !lastMsg.segments.isEmpty
@@ -703,7 +819,11 @@ final class BridgeSyncCoordinator {
             || lastMsg.segments.contains { $0.kind == .message && $0.text == chunkText }
     }
 
-    private func deduplicateInitialStreamingEvents(
+    /// TD-10: Prefix deduplication fallback when `knownSeq == 0`.
+    /// Skips non-text events (`agent_thought_chunk`, `usage_update`, `tool_call`, `tool_call_update`, `plan`, etc.)
+    /// instead of breaking early, matching accumulated `agent_message_chunk` text against `existingMessageText`
+    /// while preserving all non-text events and incremental text occurring AFTER the covered prefix.
+    func deduplicateInitialStreamingEvents(
         _ sortedEvents: [NonlocalBufferedEvent],
         vm: ACPSessionViewModel,
         truncated: Bool
@@ -714,21 +834,22 @@ final class BridgeSyncCoordinator {
               let msg = vm.chatMessages.first(where: { $0.id == streamingId }) else {
             return sortedEvents
         }
-        let existingMessageText = msg.segments
+        let segmentText = msg.segments
             .filter { $0.kind == .message }
             .map(\.text)
             .joined()
+        let existingMessageText = segmentText.isEmpty ? msg.content : segmentText
         guard !existingMessageText.isEmpty else { return sortedEvents }
 
         var accumulated = ""
         var skipCount = 0
         for (idx, event) in sortedEvents.enumerated() {
-            guard let update = event.params.objectValue?["update"]?.objectValue,
-                  let updateType = update["sessionUpdate"]?.stringValue,
-                  updateType == "agent_message_chunk",
-                  let chunk = update["content"]?.objectValue?["text"]?.stringValue else {
-                break
+            let parsed = ACPSessionUpdateParser.parse(params: event.params)
+            guard parsed.kind == "agent_message_chunk" else {
+                continue
             }
+            let chunk = ACPSessionUpdateParser.extractText(from: parsed.update)
+            guard !chunk.isEmpty else { continue }
             accumulated += chunk
             if existingMessageText == accumulated {
                 skipCount = idx + 1

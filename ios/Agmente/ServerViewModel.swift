@@ -350,6 +350,7 @@ final class ServerViewModel: ObservableObject, Identifiable {
     var clearClientTurnId: ((String, String) -> Void)?
     var markClientTurnCompleted: ((String, String) -> Void)?
     var passiveSettleDelays: ACPSessionViewModel.PassiveStreamingSettleDelays = .default
+    var nowProvider: () -> Date = { Date() }
 
     func pendingNewSessionContext() -> (placeholderId: String?, cwd: String?) {
         (pendingNewSessionPlaceholderId, pendingNewSessionCwd)
@@ -406,7 +407,8 @@ final class ServerViewModel: ObservableObject, Identifiable {
                 append: appendClosure,
                 logWire: logWireClosure
             ),
-            passiveSettleDelays: passiveSettleDelays
+            passiveSettleDelays: passiveSettleDelays,
+            nowProvider: nowProvider
         )
 
         // Set delegates and context upfront so background permissions/settles know serverId & sessionId.

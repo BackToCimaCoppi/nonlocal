@@ -8,7 +8,7 @@ struct SessionInfoSheet: View {
     let sessionId: String
     let localTitle: String?
     let localCwd: String?
-    var serverId: UUID? = nil
+    let serverId: UUID
 
     @State private var remoteInfo: NonlocalSessionInfoResult?
     @State private var isLoading = false
@@ -202,26 +202,21 @@ struct SessionInfoSheet: View {
         copiedField = fieldKey
     }
 
+    func fetchRemoteSessionInfoIfConnected() async -> NonlocalSessionInfoResult? {
+        guard model.connectionState(for: serverId) == .connected else {
+            return nil
+        }
+        return try? await model.fetchSessionInfo(serverId: serverId, sessionId: sessionId)
+    }
+
     private func loadRemoteInfo() async {
-        let isConnected: Bool = {
-            if let serverId {
-                return model.connectionState(for: serverId) == .connected
-            }
-            return model.connectionState == .connected
-        }()
-        guard isConnected else {
+        guard model.connectionState(for: serverId) == .connected else {
             remoteUnavailable = true
             return
         }
         isLoading = true
         defer { isLoading = false }
-        let fetched: NonlocalSessionInfoResult?
-        if let targetId = serverId ?? model.selectedServer?.id {
-            fetched = try? await model.fetchSessionInfo(serverId: targetId, sessionId: sessionId)
-        } else {
-            fetched = nil
-        }
-        if let fetched {
+        if let fetched = await fetchRemoteSessionInfoIfConnected() {
             remoteInfo = fetched
             remoteUnavailable = false
         } else {

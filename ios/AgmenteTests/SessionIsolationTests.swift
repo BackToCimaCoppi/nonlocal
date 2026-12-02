@@ -2313,6 +2313,1024 @@ final class SessionIsolationTests: XCTestCase {
         XCTAssertEqual(vm.availableCommands.map(\.name), ["compact"])
         XCTAssertEqual(vm.visibleConfigOptions().map(\.id), ["model", "thought_level"])
     }
+
+    // MARK: - V5 Helper Builders
+
+    private func makeV5Harness(
+        suitePrefix: String,
+        host: String,
+        connections: [ScriptedWebSocketConnection],
+        passiveSettleDelays: ACPSessionViewModel.PassiveStreamingSettleDelays = .default,
+        nowProvider: @escaping () -> Date = { Date() }
+    ) -> (appVM: AppViewModel, serverId: UUID, serverVM: ServerViewModel, manager: ACPClientManager, suite: String) {
+        let suite = "\(suitePrefix).\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let storage = SessionStorage.inMemory()
+        let provider = ScriptedSocketProvider(connections: connections)
+        let manager = ACPClientManager(
+            defaults: defaults,
+            shouldStartNetworkMonitoring: false,
+            serviceFactory: { config, encoder in
+                let client = ACPClient(configuration: config, socketProvider: provider, logger: NoOpLogger(), encoder: encoder)
+                return ACPService(client: client)
+            }
+        )
+        let appVM = AppViewModel(
+            storage: storage,
+            defaults: defaults,
+            connectionManagerFactory: { _ in manager },
+            shouldStartNetworkMonitoring: false,
+            shouldConnectOnStartup: false
+        )
+        appVM.syncCoordinator.nowProvider = nowProvider
+        appVM.addServer(name: suitePrefix, scheme: "ws", host: host, token: "tok", workingDirectory: "/tmp")
+        let serverId = appVM.selectedServerId!
+        let serverVM = appVM.serverViewModels[serverId]!
+        serverVM.passiveSettleDelays = passiveSettleDelays
+        serverVM.nowProvider = nowProvider
+        return (appVM, serverId, serverVM, manager, suite)
+    }
+
+    private func completeInitialSyncEmpty(
+        appVM: AppViewModel,
+        conn: ScriptedWebSocketConnection,
+        instanceId: String = "inst-v5",
+        materialized: [String] = []
+    ) async throws {
+        beginConnectAndInitialize(appVM)
+        try await respondInitialize(on: conn, loadSession: true)
+        try await waitUntil { conn.sentJSONObjects.contains { ($0["method"] as? String) == NonlocalMethods.sessionSync } }
+        let syncReq = try XCTUnwrap(conn.sentJSONObjects.last { ($0["method"] as? String) == NonlocalMethods.sessionSync })
+        try conn.enqueueResponse(id: syncReq["id"]!, result: .object([
+            "instanceId": .string(instanceId),
+            "materializedSessionIds": .array(materialized.map { .string($0) }),
+            "sessions": .array([])
+        ]))
+        let serverId = try XCTUnwrap(appVM.selectedServerId)
+        try await waitUntil { appVM.serverViewModels[serverId]?.hasCompletedNonlocalSync == true && !appVM.hasInitialSyncPending(for: serverId) }
+    }
+
+    private func makeSessionUpdateNotification(
+        sessionId: String,
+        kind: String,
+        content: ACP.Value? = nil,
+        extraUpdateFields: [String: ACP.Value] = [:],
+        meta: [String: ACP.Value]? = nil
+    ) -> ACP.Value {
+        var updateObj: [String: ACP.Value] = [
+            "sessionUpdate": .string(kind),
+        ]
+        if let content {
+            updateObj["content"] = content
+        }
+        for (k, v) in extraUpdateFields {
+            updateObj[k] = v
+        }
+        var paramsObj: [String: ACP.Value] = [
+            "sessionId": .string(sessionId),
+            "update": .object(updateObj),
+        ]
+        if let meta {
+            paramsObj["_meta"] = .object(meta)
+        }
+        return .object(paramsObj)
+    }
+
+    // MARK: - V5_TD4_PreSendAutoLoadIsolationTests (AC-23, AC-24, AC-25)
+
+    func testAC23_PreSendAutoLoadIsolatesEarlyAndLateSessionLoadCompletedWithOldFailedAnchor() async throws {
+        // Timing 1 (Early): .sessionLoadCompleted arrives via wire delegate BEFORE submitPrompt finalizes replay
+        do {
+            let conn = ScriptedWebSocketConnection()
+            let h = makeV5Harness(suitePrefix: "V5_TD4_AC23_early", host: "127.0.0.1:18323", connections: [conn])
+            defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+            try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn, instanceId: "inst-td4-early")
+
+            let sid = "sess-td4-early"
+            h.serverVM.setActiveSession(sid)
+            XCTAssertFalse(h.manager.isSessionMaterialized(sid))
+            let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+
+            // Seed local history [U1, A1] + historical failed delivery F_old + E_old anchored after A1
+            vm.addUserMessage(content: "U1", images: [])
+            vm.addAssistantMessage("A1")
+            let fOldId = vm.addUserMessage(content: "F_old", images: [])
+            vm.recordPendingPromptDelivery(userMessageId: fOldId, promptText: "F_old", images: [], clientTurnId: nil)
+            let eOldId = vm.addSystemErrorMessage("Old err")
+            vm.markPendingPromptDeliveryFailed(errorMessageId: eOldId)
+
+            let accepted = h.serverVM.submitPrompt(promptText: "New question", images: [])
+            XCTAssertTrue(accepted)
+            let uNewId = try XCTUnwrap(vm.pendingPromptDelivery?.userMessageId)
+
+            try await waitUntil { conn.sentJSONObjects.contains { ($0["method"] as? String) == "session/load" } }
+            let loadReq = try XCTUnwrap(conn.sentJSONObjects.first { ($0["method"] as? String) == "session/load" })
+
+            // Server replays [U1, A1, U2, A2]
+            for (kind, text) in [("user_message_chunk", "U1"), ("agent_message_chunk", "A1"), ("user_message_chunk", "U2"), ("agent_message_chunk", "A2")] {
+                let note = makeSessionUpdateNotification(
+                    sessionId: sid,
+                    kind: kind,
+                    content: .object(["type": .string("text"), "text": .string(text)])
+                )
+                try conn.enqueue(.notification(.init(method: "session/update", params: note)))
+            }
+            // Wire response triggers delegate .sessionLoadCompleted BEFORE submitPrompt's finishPreSendHistoryReplay
+            try conn.enqueueResponse(id: loadReq["id"]!, result: .object([:]))
+
+            try await waitUntil { conn.sentJSONObjects.contains { ($0["method"] as? String) == "session/prompt" } }
+
+            XCTAssertTrue(h.manager.isSessionMaterialized(sid), "AC-23 (early): session must be materialized")
+            XCTAssertTrue(vm.isStreaming, "AC-23 (early): streamingA must remain active")
+            XCTAssertEqual(vm.pendingPromptDelivery?.userMessageId, uNewId)
+            XCTAssertNotNil(vm.failedDeliveriesByMessageId[fOldId], "AC-23 (early): F_old must remain in failedDeliveriesByMessageId")
+
+            XCTAssertEqual(vm.chatMessages.count, 8, "AC-23 (early): exact 8 messages expected")
+            XCTAssertEqual(vm.chatMessages.prefix(7).map(\.content), ["U1", "A1", "F_old", "Old err", "U2", "A2", "New question"])
+            XCTAssertEqual(vm.chatMessages[2].id, fOldId)
+            XCTAssertEqual(vm.chatMessages[3].id, eOldId)
+            XCTAssertEqual(vm.chatMessages[6].id, uNewId)
+            XCTAssertEqual(vm.chatMessages[7].role, .assistant)
+            XCTAssertTrue(vm.chatMessages[7].isStreaming)
+        }
+
+        // Timing 2 (Late): finishPreSendHistoryReplay commits BEFORE delegate .sessionLoadCompleted arrives late
+        do {
+            let conn = ScriptedWebSocketConnection()
+            let h = makeV5Harness(suitePrefix: "V5_TD4_AC23_late", host: "127.0.0.1:18329", connections: [conn])
+            defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+
+            let sid = "sess-td4-late"
+            h.serverVM.setActiveSession(sid)
+            let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+
+            vm.addUserMessage(content: "U1", images: [])
+            vm.addAssistantMessage("A1")
+            let fOldId = vm.addUserMessage(content: "F_old", images: [])
+            vm.recordPendingPromptDelivery(userMessageId: fOldId, promptText: "F_old", images: [], clientTurnId: nil)
+            let eOldId = vm.addSystemErrorMessage("Old err")
+            vm.markPendingPromptDeliveryFailed(errorMessageId: eOldId)
+
+            let uNewId = vm.addUserMessage(content: "New question", images: [])
+            vm.recordPendingPromptDelivery(userMessageId: uNewId, promptText: "New question", images: [], clientTurnId: nil)
+            vm.startNewStreamingResponse()
+
+            let snapshot = vm.beginPreSendHistoryReplay(pendingUserMessageId: uNewId)
+            for (kind, text) in [("user_message_chunk", "U1"), ("agent_message_chunk", "A1"), ("user_message_chunk", "U2"), ("agent_message_chunk", "A2")] {
+                let note = makeSessionUpdateNotification(
+                    sessionId: sid,
+                    kind: kind,
+                    content: .object(["type": .string("text"), "text": .string(text)])
+                )
+                vm.handleChatUpdate(note, activeSessionId: sid, serverId: h.serverId)
+            }
+            // submitPrompt finalizes BEFORE delegate .sessionLoadCompleted arrives
+            vm.finishPreSendHistoryReplay(snapshot: snapshot)
+            h.manager.markSessionMaterialized(sid)
+
+            // Now late .sessionLoadCompleted arrives!
+            vm.handleSessionLoadCompleted(serverId: h.serverId, sessionId: sid)
+
+            XCTAssertTrue(h.manager.isSessionMaterialized(sid), "AC-23 (late): session must be materialized")
+            XCTAssertTrue(vm.isStreaming, "AC-23 (late): late .sessionLoadCompleted must NOT delete streamingA or clear isStreaming")
+            XCTAssertEqual(vm.pendingPromptDelivery?.userMessageId, uNewId)
+            XCTAssertNotNil(vm.failedDeliveriesByMessageId[fOldId])
+            XCTAssertEqual(vm.chatMessages.count, 8, "AC-23 (late): exact 8 messages expected")
+            XCTAssertEqual(vm.chatMessages.prefix(7).map(\.content), ["U1", "A1", "F_old", "Old err", "U2", "A2", "New question"])
+            XCTAssertEqual(vm.chatMessages[2].id, fOldId)
+            XCTAssertEqual(vm.chatMessages[3].id, eOldId)
+            XCTAssertEqual(vm.chatMessages[6].id, uNewId)
+            XCTAssertEqual(vm.chatMessages[7].role, .assistant)
+            XCTAssertTrue(vm.chatMessages[7].isStreaming)
+        }
+    }
+
+    func testAC24_PreSendAutoLoadNeverDeduplicatesIdenticalRepeatedPromptText() async throws {
+        let conn = ScriptedWebSocketConnection()
+        let h = makeV5Harness(suitePrefix: "V5_TD4_AC24", host: "127.0.0.1:18324", connections: [conn])
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn, instanceId: "inst-td4-24")
+
+        let sid = "sess-td4-24"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+
+        let accepted = h.serverVM.submitPrompt(promptText: "Continue", images: [])
+        XCTAssertTrue(accepted)
+        let uNewId = try XCTUnwrap(vm.pendingPromptDelivery?.userMessageId)
+
+        try await waitUntil { conn.sentJSONObjects.contains { ($0["method"] as? String) == "session/load" } }
+        let loadReq = try XCTUnwrap(conn.sentJSONObjects.first { ($0["method"] as? String) == "session/load" })
+
+        // Server history ends with the exact same text "Continue"
+        for (kind, text) in [("user_message_chunk", "Continue"), ("agent_message_chunk", "Previous answer")] {
+            let note = makeSessionUpdateNotification(
+                sessionId: sid,
+                kind: kind,
+                content: .object(["type": .string("text"), "text": .string(text)])
+            )
+            try conn.enqueue(.notification(.init(method: "session/update", params: note)))
+        }
+        try conn.enqueueResponse(id: loadReq["id"]!, result: .object([:]))
+
+        try await waitUntil { conn.sentJSONObjects.contains { ($0["method"] as? String) == "session/prompt" } }
+
+        XCTAssertEqual(vm.chatMessages.count, 4)
+        XCTAssertEqual(vm.chatMessages[0].content, "Continue")
+        XCTAssertEqual(vm.chatMessages[1].content, "Previous answer")
+        XCTAssertEqual(vm.chatMessages[2].content, "Continue")
+        XCTAssertNotEqual(vm.chatMessages[2].id, vm.chatMessages[0].id, "AC-24: must never merge U_new into U_prev")
+        XCTAssertEqual(vm.chatMessages[2].id, uNewId)
+        XCTAssertEqual(vm.pendingPromptDelivery?.userMessageId, uNewId)
+        XCTAssertTrue(vm.chatMessages[3].isStreaming)
+    }
+
+    func testAC25_PreSendAutoLoadFailurePreservesUNewInPlaceAndRetainsHistoricalFailures() async throws {
+        let conn = ScriptedWebSocketConnection()
+        let h = makeV5Harness(suitePrefix: "V5_TD4_AC25", host: "127.0.0.1:18325", connections: [conn])
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn, instanceId: "inst-td4-25")
+
+        let sid = "sess-td4-25"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+
+        // Existing historical failure F_old
+        let fOldId = vm.addUserMessage(content: "F_old", images: [])
+        vm.recordPendingPromptDelivery(userMessageId: fOldId, promptText: "F_old", images: [], clientTurnId: nil)
+        let eOldId = vm.addSystemErrorMessage("Old err")
+        vm.markPendingPromptDeliveryFailed(errorMessageId: eOldId)
+
+        let accepted = h.serverVM.submitPrompt(promptText: "U_new", images: [])
+        XCTAssertTrue(accepted)
+        let uNewId = try XCTUnwrap(vm.pendingPromptDelivery?.userMessageId)
+
+        try await waitUntil { conn.sentJSONObjects.contains { ($0["method"] as? String) == "session/load" } }
+        // While session/load is in-flight, U_new MUST still be visible in chatMessages (no flash blank)
+        XCTAssertTrue(vm.chatMessages.contains { $0.id == uNewId }, "AC-25: U_new must remain visible during session/load")
+
+        let loadReq = try XCTUnwrap(conn.sentJSONObjects.first { ($0["method"] as? String) == "session/load" })
+        try conn.enqueueError(id: loadReq["id"]!, code: -32603, message: "Load failed")
+
+        try await waitUntil { vm.failedDeliveriesByMessageId[uNewId] != nil }
+
+        XCTAssertTrue(vm.chatMessages.contains { $0.id == uNewId }, "AC-25: U_new must remain in chatMessages after load failure")
+        XCTAssertNotNil(vm.failedDeliveriesByMessageId[uNewId], "AC-25: U_new must be marked failed with retry/delete")
+        XCTAssertNotNil(vm.failedDeliveriesByMessageId[fOldId], "AC-25: F_old must remain intact in failedDeliveriesByMessageId")
+        XCTAssertFalse(vm.isStreaming)
+    }
+
+    // MARK: - V5_TD9_UndeliveredPendingAndLatestTurnRecoveryTests (AC-32 ~ AC-35, AC-65)
+
+    private func reconnectAndSync(
+        appVM: AppViewModel,
+        serverId: UUID,
+        conn: ScriptedWebSocketConnection,
+        syncResult: ACP.Value
+    ) async throws {
+        let client = ACPClient(
+            configuration: .init(endpoint: URL(string: "ws://127.0.0.1:18330")!, pingInterval: nil),
+            socketProvider: ScriptedSocketProvider(connections: [conn])
+        )
+        let service = ACPService(client: client)
+        try await service.connect()
+        appVM.setServiceForTesting(service, for: serverId)
+        _ = appVM.beginInitialSyncIfNeeded(for: serverId)
+        try await waitUntil { conn.sentJSONObjects.contains { ($0["method"] as? String) == NonlocalMethods.sessionSync } }
+        let syncReq = try XCTUnwrap(conn.sentJSONObjects.last { ($0["method"] as? String) == NonlocalMethods.sessionSync })
+        try conn.enqueueResponse(id: syncReq["id"]!, result: syncResult)
+        await appVM.awaitInitialSyncIfNeeded(for: serverId)
+    }
+
+    func testAC32_UndeliveredPendingWithNilLatestTurnPreservesFailedBubble() async throws {
+        let conn1 = ScriptedWebSocketConnection()
+        let conn2 = ScriptedWebSocketConnection()
+        let h = makeV5Harness(suitePrefix: "V5_TD9_AC32", host: "127.0.0.1:18332", connections: [conn1])
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td9-32")
+
+        let sid = "sess-td9-32"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+        let uC2Id = vm.addUserMessage(content: "Unsent c2", images: [])
+        vm.recordPendingPromptDelivery(userMessageId: uC2Id, promptText: "Unsent c2", images: [], clientTurnId: "c2")
+        vm.startNewStreamingResponse()
+        h.appVM.syncCoordinator.recordSentClientTurnId(serverId: h.serverId, sessionId: sid, clientTurnId: "c2")
+
+        try await reconnectAndSync(
+            appVM: h.appVM,
+            serverId: h.serverId,
+            conn: conn2,
+            syncResult: .object([
+                "instanceId": .string("inst-td9-32"),
+                "materializedSessionIds": .array([.string(sid)]),
+                "sessions": .array([
+                    .object(["sessionId": .string(sid)])
+                ])
+            ])
+        )
+
+        XCTAssertNil(h.appVM.syncCoordinator.pendingClientTurnIds[h.serverId]?[sid])
+        XCTAssertNotNil(vm.failedDeliveriesByMessageId[uC2Id], "AC-32: c2 must not evaporate on latestTurn == nil")
+        XCTAssertEqual(vm.failedDeliveriesByMessageId[uC2Id]?.promptText, "Unsent c2")
+        XCTAssertTrue(vm.chatMessages.contains { $0.id == uC2Id })
+        XCTAssertTrue(vm.chatMessages.contains { $0.role == .system && $0.isError })
+    }
+
+    func testAC33_UndeliveredPendingCoexistsWithFinalizedFastPathWithoutDuplicatingC1() async throws {
+        let conn1 = ScriptedWebSocketConnection()
+        let conn2 = ScriptedWebSocketConnection()
+        let h = makeV5Harness(suitePrefix: "V5_TD9_AC33", host: "127.0.0.1:18333", connections: [conn1])
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td9-33")
+
+        let sid = "sess-td9-33"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+        vm.addUserMessage(content: "U1", images: [])
+        vm.addAssistantMessage("A1_full")
+        let uC2Id = vm.addUserMessage(content: "U_c2", images: [])
+        vm.recordPendingPromptDelivery(userMessageId: uC2Id, promptText: "U_c2", images: [], clientTurnId: "c2")
+        vm.startNewStreamingResponse()
+        h.appVM.syncCoordinator.recordSentClientTurnId(serverId: h.serverId, sessionId: sid, clientTurnId: "c2")
+
+        let c1Event = makeSessionUpdateNotification(
+            sessionId: sid,
+            kind: "agent_message_chunk",
+            content: .object(["type": .string("text"), "text": .string("A1_full")])
+        )
+        try await reconnectAndSync(
+            appVM: h.appVM,
+            serverId: h.serverId,
+            conn: conn2,
+            syncResult: .object([
+                "instanceId": .string("inst-td9-33"),
+                "materializedSessionIds": .array([.string(sid)]),
+                "sessions": .array([
+                    .object([
+                        "sessionId": .string(sid),
+                        "latestTurn": .object([
+                            "turnId": .string("t-c1"),
+                            "clientTurnId": .string("c1"),
+                            "status": .string("completed"),
+                            "stopReason": .string("end_turn"),
+                            "lastSeq": .int(1),
+                            "events": .array([
+                                .object(["seq": .int(1), "method": .string("session/update"), "params": c1Event])
+                            ])
+                        ])
+                    ])
+                ])
+            ])
+        )
+
+        XCTAssertTrue(h.manager.isSessionMaterialized(sid), "AC-33: session must be materialized")
+        XCTAssertNotNil(vm.failedDeliveriesByMessageId[uC2Id], "AC-33: failed c2 must survive finalized fast path")
+        let assistantMsgs = vm.chatMessages.filter { $0.role == .assistant }
+        XCTAssertEqual(assistantMsgs.count, 1)
+        XCTAssertEqual(assistantMsgs[0].content, "A1_full", "AC-33: A1_full must never be duplicated")
+        XCTAssertEqual(vm.chatMessages.map(\.role), [.user, .assistant, .user, .system])
+        XCTAssertEqual(vm.chatMessages[2].id, uC2Id)
+    }
+
+    func testAC34_UndeliveredPendingCompletesC1DeltaFirstThenAppendsFailedC2AtTail() async throws {
+        let conn1 = ScriptedWebSocketConnection()
+        let conn2 = ScriptedWebSocketConnection()
+        let h = makeV5Harness(suitePrefix: "V5_TD9_AC34", host: "127.0.0.1:18334", connections: [conn1])
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td9-34")
+
+        let sid = "sess-td9-34"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+        vm.addUserMessage(content: "U1", images: [])
+        vm.startNewStreamingResponse()
+        vm.appendAssistantText("Part1", kind: .message)
+        // Sending c2 abandons streaming on A1 and appends U_c2 + empty streaming placeholder
+        vm.abandonStreamingMessage()
+        let uC2Id = vm.addUserMessage(content: "U_c2", images: [])
+        vm.recordPendingPromptDelivery(userMessageId: uC2Id, promptText: "U_c2", images: [], clientTurnId: "c2")
+        vm.startNewStreamingResponse()
+        h.appVM.syncCoordinator.recordSentClientTurnId(serverId: h.serverId, sessionId: sid, clientTurnId: "c2")
+
+        let ev1 = makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("Part1")]))
+        let ev2 = makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("Part2")]))
+        try await reconnectAndSync(
+            appVM: h.appVM,
+            serverId: h.serverId,
+            conn: conn2,
+            syncResult: .object([
+                "instanceId": .string("inst-td9-34"),
+                "materializedSessionIds": .array([.string(sid)]),
+                "sessions": .array([
+                    .object([
+                        "sessionId": .string(sid),
+                        "latestTurn": .object([
+                            "turnId": .string("t-c1"),
+                            "clientTurnId": .string("c1"),
+                            "status": .string("completed"),
+                            "stopReason": .string("end_turn"),
+                            "lastSeq": .int(2),
+                            "events": .array([
+                                .object(["seq": .int(1), "method": .string("session/update"), "params": ev1]),
+                                .object(["seq": .int(2), "method": .string("session/update"), "params": ev2]),
+                            ])
+                        ])
+                    ])
+                ])
+            ])
+        )
+
+        XCTAssertTrue(h.manager.isSessionMaterialized(sid))
+        XCTAssertEqual(vm.chatMessages.count, 4)
+        XCTAssertEqual(vm.chatMessages[0].content, "U1")
+        XCTAssertEqual(vm.chatMessages[1].content, "Part1Part2", "AC-34: A1 must complete to Part1Part2")
+        XCTAssertEqual(vm.chatMessages[2].id, uC2Id)
+        XCTAssertEqual(vm.chatMessages[2].content, "U_c2")
+        XCTAssertEqual(vm.chatMessages[3].role, .system)
+        XCTAssertTrue(vm.chatMessages[3].isError)
+        XCTAssertEqual(vm.failedDeliveriesByMessageId[uC2Id]?.promptText, "U_c2")
+    }
+
+    func testAC35_UndeliveredPendingCoexistsNonDestructivelyWithActiveTurnAndPermissionCard() async throws {
+        let conn1 = ScriptedWebSocketConnection()
+        let conn2 = ScriptedWebSocketConnection()
+        let h = makeV5Harness(suitePrefix: "V5_TD9_AC35", host: "127.0.0.1:18335", connections: [conn1])
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td9-35")
+
+        let sid = "sess-td9-35"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+        vm.addUserMessage(content: "U1", images: [])
+        vm.startNewStreamingResponse()
+        vm.appendAssistantText("Streaming1", kind: .message)
+        let aC1Id = try XCTUnwrap(vm.currentStreamingAssistantMessageId())
+
+        // Pending permission card P1 on c1
+        let permParams: ACP.Value = .object([
+            "sessionId": .string(sid),
+            "toolCall": .object([
+                "toolCallId": .string("tc-p1"),
+                "title": .string("Run shell"),
+                "kind": .string("execute"),
+                "status": .string("awaiting_permission"),
+            ]),
+            "options": .array([
+                .object(["optionId": .string("allow_once"), "name": .string("Allow"), "kind": .string("allow_once")])
+            ])
+        ])
+        let permReqId: ACP.ID = .string("perm-P1")
+        vm.handlePermissionRequest(ACP.AnyRequest(id: permReqId, method: "session/request_permission", params: permParams))
+        XCTAssertTrue(vm.ownsPermissionRequest(permReqId))
+
+        // Local c2 added & undelivered
+        let uC2Id = vm.addUserMessage(content: "U_c2", images: [])
+        vm.recordPendingPromptDelivery(userMessageId: uC2Id, promptText: "U_c2", images: [], clientTurnId: "c2")
+        h.appVM.syncCoordinator.recordSentClientTurnId(serverId: h.serverId, sessionId: sid, clientTurnId: "c2")
+
+        let ev1 = makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("Streaming1")]))
+        try await reconnectAndSync(
+            appVM: h.appVM,
+            serverId: h.serverId,
+            conn: conn2,
+            syncResult: .object([
+                "instanceId": .string("inst-td9-35"),
+                "materializedSessionIds": .array([.string(sid)]),
+                "sessions": .array([
+                    .object([
+                        "sessionId": .string(sid),
+                        "latestTurn": .object([
+                            "turnId": .string("t-c1-active"),
+                            "clientTurnId": .string("c1"),
+                            "status": .string("active"),
+                            "lastSeq": .int(1),
+                            "events": .array([
+                                .object(["seq": .int(1), "method": .string("session/update"), "params": ev1])
+                            ]),
+                            "pendingPermissions": .array([
+                                .object([
+                                    "requestId": .string("perm-P1"),
+                                    "params": permParams
+                                ])
+                            ])
+                        ])
+                    ])
+                ])
+            ])
+        )
+
+        // Non-destructive coexistence: active streaming + P1 preserved + failed c2 at tail
+        XCTAssertTrue(vm.isStreaming, "AC-35: active turn c1 must remain streaming")
+        XCTAssertTrue(vm.ownsPermissionRequest(permReqId), "AC-35: permission card P1 must remain intact")
+        XCTAssertNotNil(vm.failedDeliveriesByMessageId[uC2Id], "AC-35: c2 must be marked failed at tail")
+
+        // Subsequent live chunk for c1 MUST append to original A_c1 without splitting across failed U_c2!
+        let liveChunk = makeSessionUpdateNotification(
+            sessionId: sid,
+            kind: "agent_message_chunk",
+            content: .object(["type": .string("text"), "text": .string(" + Streaming2")]),
+            meta: [
+                NonlocalMethods.turnIdMetaKey: .string("t-c1-active"),
+                NonlocalMethods.seqMetaKey: .int(2),
+            ]
+        )
+        h.appVM.syncCoordinator.processLiveChatUpdate(liveChunk, serverId: h.serverId)
+
+        let assistantMessages = vm.chatMessages.filter { $0.role == .assistant }
+        XCTAssertEqual(assistantMessages.count, 1, "AC-35: must NOT split a second AI bubble past failed U_c2")
+        XCTAssertEqual(assistantMessages[0].id, aC1Id)
+        let mergedMessageText = assistantMessages[0].segments
+            .filter { $0.kind == .message }
+            .map(\.text)
+            .joined()
+        XCTAssertEqual(mergedMessageText, "Streaming1 + Streaming2")
+    }
+
+    func testAC65_UndeliveredPendingCoexistsWithLatestTurnErrorWithoutEvaporatingC2() async throws {
+        let conn1 = ScriptedWebSocketConnection()
+        let conn2 = ScriptedWebSocketConnection()
+        let h = makeV5Harness(suitePrefix: "V5_TD9_AC65", host: "127.0.0.1:18365", connections: [conn1])
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td9-65")
+
+        let sid = "sess-td9-65"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+        vm.addUserMessage(content: "U1", images: [])
+        let uC2Id = vm.addUserMessage(content: "U_c2", images: [])
+        vm.recordPendingPromptDelivery(userMessageId: uC2Id, promptText: "U_c2", images: [], clientTurnId: "c2")
+        vm.startNewStreamingResponse()
+        h.appVM.syncCoordinator.recordSentClientTurnId(serverId: h.serverId, sessionId: sid, clientTurnId: "c2")
+
+        try await reconnectAndSync(
+            appVM: h.appVM,
+            serverId: h.serverId,
+            conn: conn2,
+            syncResult: .object([
+                "instanceId": .string("inst-td9-65"),
+                "materializedSessionIds": .array([.string(sid)]),
+                "sessions": .array([
+                    .object([
+                        "sessionId": .string(sid),
+                        "latestTurn": .object([
+                            "turnId": .string("t-c1-err"),
+                            "clientTurnId": .string("c1"),
+                            "status": .string("error"),
+                            "lastSeq": .int(1),
+                            "events": .array([]),
+                            "error": .object([
+                                "code": .int(-32000),
+                                "message": .string("Upstream crashed on c1")
+                            ])
+                        ])
+                    ])
+                ])
+            ])
+        )
+
+        XCTAssertTrue(h.manager.isSessionMaterialized(sid), "AC-65: session must be materialized")
+        XCTAssertNotNil(vm.failedDeliveriesByMessageId[uC2Id], "AC-65: c2 must not evaporate on latestTurn.status == .error")
+        XCTAssertEqual(vm.failedDeliveriesByMessageId[uC2Id]?.promptText, "U_c2")
+        XCTAssertTrue(vm.chatMessages.contains { $0.role == .system && $0.isError && $0.content == "Upstream crashed on c1" })
+        XCTAssertTrue(vm.chatMessages.contains { $0.id == uC2Id })
+        XCTAssertEqual(vm.chatMessages.last?.role, .system)
+        XCTAssertEqual(vm.chatMessages.last?.isError, true)
+    }
+
+    // MARK: - V5_TD10_ThinkingStreamDedupeTests (AC-36, AC-37, AC-38)
+
+    func testAC36_LiveChatUpdateInitializesAppliedTurnProgressAndReconnectSkipsAlreadyAppliedSeq() async throws {
+        let conn1 = ScriptedWebSocketConnection()
+        let conn2 = ScriptedWebSocketConnection()
+        let h = makeV5Harness(suitePrefix: "V5_TD10_AC36", host: "127.0.0.1:18336", connections: [conn1])
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td10-36")
+
+        let sid = "sess-td10-36"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+        vm.startNewStreamingResponse()
+
+        XCTAssertNil(h.appVM.syncCoordinator.appliedTurnProgress[h.serverId]?[sid])
+
+        let seq1 = makeSessionUpdateNotification(
+            sessionId: sid,
+            kind: "agent_thought_chunk",
+            content: .object(["type": .string("text"), "text": .string("Thinking step 1")]),
+            meta: [NonlocalMethods.turnIdMetaKey: .string("T1"), NonlocalMethods.seqMetaKey: .int(1)]
+        )
+        let seq2 = makeSessionUpdateNotification(
+            sessionId: sid,
+            kind: "agent_message_chunk",
+            content: .object(["type": .string("text"), "text": .string("FirstHalf")]),
+            meta: [NonlocalMethods.turnIdMetaKey: .string("T1"), NonlocalMethods.seqMetaKey: .int(2)]
+        )
+        h.appVM.syncCoordinator.processLiveChatUpdate(seq1, serverId: h.serverId)
+        h.appVM.syncCoordinator.processLiveChatUpdate(seq2, serverId: h.serverId)
+
+        let progress = try XCTUnwrap(h.appVM.syncCoordinator.appliedTurnProgress[h.serverId]?[sid])
+        XCTAssertEqual(progress.turnId, "T1")
+        XCTAssertEqual(progress.lastSeq, 2, "AC-36: live stream must initialize & advance appliedTurnProgress")
+
+        // Reconnect sync delivers seq 1..4 (3 & 4 are "Second" + "Half")
+        let seq3 = makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("Second")]))
+        let seq4 = makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("Half")]))
+        try await reconnectAndSync(
+            appVM: h.appVM,
+            serverId: h.serverId,
+            conn: conn2,
+            syncResult: .object([
+                "instanceId": .string("inst-td10-36"),
+                "materializedSessionIds": .array([.string(sid)]),
+                "sessions": .array([
+                    .object([
+                        "sessionId": .string(sid),
+                        "latestTurn": .object([
+                            "turnId": .string("T1"),
+                            "status": .string("completed"),
+                            "stopReason": .string("end_turn"),
+                            "lastSeq": .int(4),
+                            "events": .array([
+                                .object(["seq": .int(1), "method": .string("session/update"), "params": seq1]),
+                                .object(["seq": .int(2), "method": .string("session/update"), "params": seq2]),
+                                .object(["seq": .int(3), "method": .string("session/update"), "params": seq3]),
+                                .object(["seq": .int(4), "method": .string("session/update"), "params": seq4]),
+                            ])
+                        ])
+                    ])
+                ])
+            ])
+        )
+
+        let assistant = try XCTUnwrap(vm.chatMessages.last(where: { $0.role == .assistant }))
+        XCTAssertEqual(assistant.content, "FirstHalfSecondHalf", "AC-36: exact single copy without duplication")
+    }
+
+    func testAC37_LiveChatUpdateIdempotentSameTurnAndOverwritesOnTurnSwitch() async throws {
+        let conn1 = ScriptedWebSocketConnection()
+        let conn2 = ScriptedWebSocketConnection()
+        let h = makeV5Harness(suitePrefix: "V5_TD10_AC37", host: "127.0.0.1:18337", connections: [conn1])
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td10-37")
+
+        let sid = "sess-td10-37"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+        vm.startNewStreamingResponse()
+        vm.appendAssistantText("Turn1Body", kind: .message)
+        h.appVM.syncCoordinator.appliedTurnProgress[h.serverId, default: [:]][sid] = (turnId: "T1", lastSeq: 4)
+
+        // 1. Same turn seq <= 4 must be skipped idempotently
+        let dup3 = makeSessionUpdateNotification(
+            sessionId: sid,
+            kind: "agent_message_chunk",
+            content: .object(["type": .string("text"), "text": .string("DUP3")]),
+            meta: [NonlocalMethods.turnIdMetaKey: .string("T1"), NonlocalMethods.seqMetaKey: .int(3)]
+        )
+        let dup4 = makeSessionUpdateNotification(
+            sessionId: sid,
+            kind: "agent_message_chunk",
+            content: .object(["type": .string("text"), "text": .string("DUP4")]),
+            meta: [NonlocalMethods.turnIdMetaKey: .string("T1"), NonlocalMethods.seqMetaKey: .int(4)]
+        )
+        h.appVM.syncCoordinator.processLiveChatUpdate(dup3, serverId: h.serverId)
+        h.appVM.syncCoordinator.processLiveChatUpdate(dup4, serverId: h.serverId)
+        XCTAssertEqual(vm.chatMessages.last?.content, "Turn1Body", "AC-37: seq <= 4 must be skipped")
+
+        // 2. New turn T2 seq=1 immediately overwrites progress to (T2, 1) without nil gap
+        vm.finishStreamingMessage()
+        vm.addUserMessage(content: "U2", images: [])
+        vm.startNewStreamingResponse()
+        let t2Seq1 = makeSessionUpdateNotification(
+            sessionId: sid,
+            kind: "agent_message_chunk",
+            content: .object(["type": .string("text"), "text": .string("Turn2Start")]),
+            meta: [NonlocalMethods.turnIdMetaKey: .string("T2"), NonlocalMethods.seqMetaKey: .int(1)]
+        )
+        h.appVM.syncCoordinator.processLiveChatUpdate(t2Seq1, serverId: h.serverId)
+        let switched = try XCTUnwrap(h.appVM.syncCoordinator.appliedTurnProgress[h.serverId]?[sid])
+        XCTAssertEqual(switched.turnId, "T2")
+        XCTAssertEqual(switched.lastSeq, 1, "AC-37: turn switch must immediately overwrite to (T2, 1)")
+
+        // Reconnect sync replays T2 seq 1..2 -> skips seq 1, applies only seq 2
+        let t2Seq2 = makeSessionUpdateNotification(
+            sessionId: sid,
+            kind: "agent_message_chunk",
+            content: .object(["type": .string("text"), "text": .string("End")])
+        )
+        try await reconnectAndSync(
+            appVM: h.appVM,
+            serverId: h.serverId,
+            conn: conn2,
+            syncResult: .object([
+                "instanceId": .string("inst-td10-37"),
+                "materializedSessionIds": .array([.string(sid)]),
+                "sessions": .array([
+                    .object([
+                        "sessionId": .string(sid),
+                        "latestTurn": .object([
+                            "turnId": .string("T2"),
+                            "status": .string("completed"),
+                            "stopReason": .string("end_turn"),
+                            "lastSeq": .int(2),
+                            "events": .array([
+                                .object(["seq": .int(1), "method": .string("session/update"), "params": t2Seq1]),
+                                .object(["seq": .int(2), "method": .string("session/update"), "params": t2Seq2]),
+                            ])
+                        ])
+                    ])
+                ])
+            ])
+        )
+        let lastAssistant = try XCTUnwrap(vm.chatMessages.last(where: { $0.role == .assistant }))
+        XCTAssertEqual(lastAssistant.content, "Turn2StartEnd")
+    }
+
+    func testAC38_KnownSeqZeroPrefixDedupeSkipsPrecedingNonTextAndPreservesTrailingNonTextEvents() throws {
+        let conn = ScriptedWebSocketConnection()
+        let h = makeV5Harness(suitePrefix: "V5_TD10_AC38", host: "127.0.0.1:18338", connections: [conn])
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+
+        let sid = "sess-td10-38"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+        vm.startNewStreamingResponse()
+        vm.appendAssistantText("Hello ", kind: .message)
+
+        let events: [NonlocalBufferedEvent] = [
+            NonlocalBufferedEvent(seq: 1, method: "session/update", params: makeSessionUpdateNotification(sessionId: sid, kind: "agent_thought_chunk", content: .object(["type": .string("text"), "text": .string("Thought1")]))),
+            NonlocalBufferedEvent(seq: 2, method: "session/update", params: makeSessionUpdateNotification(sessionId: sid, kind: "usage_update", extraUpdateFields: ["used": .int(100), "size": .int(1000)])),
+            NonlocalBufferedEvent(seq: 3, method: "session/update", params: makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("Hello ")]))),
+            NonlocalBufferedEvent(seq: 4, method: "session/update", params: makeSessionUpdateNotification(sessionId: sid, kind: "tool_call", extraUpdateFields: ["toolCallId": .string("tc-1"), "title": .string("run"), "status": .string("in_progress")])),
+            NonlocalBufferedEvent(seq: 5, method: "session/update", params: makeSessionUpdateNotification(sessionId: sid, kind: "plan", extraUpdateFields: ["entries": .array([.object(["content": .string("p-1"), "priority": .string("high"), "status": .string("pending")])])])),
+            NonlocalBufferedEvent(seq: 6, method: "session/update", params: makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("World")]))),
+        ]
+
+        let deduped = h.appVM.syncCoordinator.deduplicateInitialStreamingEvents(events, vm: vm, truncated: false)
+
+        // Exact slice: skipped seq 1..3, preserved seq 4 (tool_call), seq 5 (plan), seq 6 (World)
+        XCTAssertEqual(deduped.map(\.seq), [4, 5, 6], "AC-38: must skip covered prefix + preceding non-text and keep trailing non-text + delta")
+        XCTAssertEqual(ACPSessionUpdateParser.parse(params: deduped[0].params).kind, "tool_call")
+        XCTAssertEqual(ACPSessionUpdateParser.parse(params: deduped[1].params).kind, "plan")
+        XCTAssertEqual(ACPSessionUpdateParser.parse(params: deduped[2].params).kind, "agent_message_chunk")
+
+        for ev in deduped {
+            vm.handleSessionUpdateEvents(ev.params, activeSessionId: sid, serverId: h.serverId)
+        }
+        XCTAssertEqual(vm.plan.map(\.content), ["p-1"])
+        XCTAssertEqual(vm.chatMessages.last(where: { $0.role == .assistant })?.content, "Hello World")
+    }
+
+    // MARK: - V5_TD6_PassiveSettleAndDeadlineTests (AC-39 ~ AC-42)
+
+    private func iso8601String(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    func testAC39_OldBridgeQuietElapsedOver60sHitsFastPathWithoutDuplicatingReply() async throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_760_100_000)
+        let conn1 = ScriptedWebSocketConnection()
+        let conn2 = ScriptedWebSocketConnection()
+        let h = makeV5Harness(
+            suitePrefix: "V5_TD6_AC39",
+            host: "127.0.0.1:18339",
+            connections: [conn1],
+            nowProvider: { fixedNow }
+        )
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td6-39")
+
+        let sid = "sess-td6-39"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+        vm.addUserMessage(content: "Ask me", images: [])
+        vm.addAssistantMessage("Full reply once")
+        XCTAssertFalse(vm.isStreaming)
+
+        let ev = makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("Full reply once")]))
+        try await reconnectAndSync(
+            appVM: h.appVM,
+            serverId: h.serverId,
+            conn: conn2,
+            syncResult: .object([
+                "instanceId": .string("inst-td6-39"),
+                "materializedSessionIds": .array([.string(sid)]),
+                "sessions": .array([
+                    .object([
+                        "sessionId": .string(sid),
+                        "lastActivityAt": .string(iso8601String(fixedNow.addingTimeInterval(-75))),
+                        "latestTurn": .object([
+                            "turnId": .string("t-old-bridge"),
+                            "status": .string("completed"),
+                            "stopReason": .string("end_turn"),
+                            "hasUnresolvedToolCalls": .bool(true),
+                            "lastSeq": .int(1),
+                            "events": .array([.object(["seq": .int(1), "method": .string("session/update"), "params": ev])])
+                        ])
+                    ])
+                ])
+            ])
+        )
+
+        XCTAssertFalse(vm.isStreaming, "AC-39: elapsed 75s >= 60s must stay non-streaming")
+        let assistants = vm.chatMessages.filter { $0.role == .assistant }
+        XCTAssertEqual(assistants.count, 1)
+        XCTAssertEqual(assistants[0].content, "Full reply once", "AC-39: fast path must prevent duplicate reply")
+    }
+
+    func testAC40_NonFastPathQuietElapsedOver60sStopsImmediatelyAndPreservesStopReasonAndUnread() async throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_760_200_000)
+        let conn1 = ScriptedWebSocketConnection()
+        let conn2 = ScriptedWebSocketConnection()
+        let h = makeV5Harness(
+            suitePrefix: "V5_TD6_AC40",
+            host: "127.0.0.1:18340",
+            connections: [conn1],
+            nowProvider: { fixedNow }
+        )
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td6-40")
+
+        // Initialize unread baseline so background session completion marks unread
+        h.serverVM.unreadTracker.hydrate(from: [], baselineInitialized: true)
+        let sid = "sess-td6-40"
+        let vm = h.serverVM.sessionViewModel(for: sid)
+        vm.addUserMessage(content: "Question", images: [])
+        vm.startNewStreamingResponse()
+
+        let ev = makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("Delayed delta")]))
+        try await reconnectAndSync(
+            appVM: h.appVM,
+            serverId: h.serverId,
+            conn: conn2,
+            syncResult: .object([
+                "instanceId": .string("inst-td6-40"),
+                "materializedSessionIds": .array([.string(sid)]),
+                "sessions": .array([
+                    .object([
+                        "sessionId": .string(sid),
+                        "lastActivityAt": .string(iso8601String(fixedNow.addingTimeInterval(-75))),
+                        "latestTurn": .object([
+                            "turnId": .string("t-delta-40"),
+                            "status": .string("completed"),
+                            "stopReason": .string("end_turn"),
+                            "hasUnresolvedToolCalls": .bool(true),
+                            "lastSeq": .int(1),
+                            "events": .array([.object(["seq": .int(1), "method": .string("session/update"), "params": ev])])
+                        ])
+                    ])
+                ])
+            ])
+        )
+
+        XCTAssertEqual(vm.stopReason, "end_turn", "AC-40: stopReason must be preserved")
+        XCTAssertFalse(vm.isStreaming, "AC-40: elapsed 75s >= 60s must stop immediately without 60s wait")
+        XCTAssertFalse(vm.isActivelyRunning)
+        XCTAssertTrue(h.serverVM.isSessionUnread(sid), "AC-40: unread state must update for non-viewing session")
+        XCTAssertEqual(vm.chatMessages.last(where: { $0.role == .assistant })?.content, "Delayed delta")
+    }
+
+    func testAC41_AbsoluteDeadlineHonorsRemainingWindowAndLateUsageUpdateDoesNotResetTimer() async throws {
+        // Use 300ms activeToolNs (1/3 elapsed = 100ms, remaining deadline = 200ms)
+        let delays = ACPSessionViewModel.PassiveStreamingSettleDelays(
+            usageAfterMessageNs: 50_000_000,
+            messageNs: 100_000_000,
+            thoughtOrCompletedToolNs: 150_000_000,
+            activeToolNs: 300_000_000
+        )
+        let conn1 = ScriptedWebSocketConnection()
+        let conn2 = ScriptedWebSocketConnection()
+        let h = makeV5Harness(
+            suitePrefix: "V5_TD6_AC41",
+            host: "127.0.0.1:18341",
+            connections: [conn1],
+            passiveSettleDelays: delays,
+            nowProvider: { Date() }
+        )
+        defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+        try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td6-41")
+
+        let sid = "sess-td6-41"
+        h.serverVM.setActiveSession(sid)
+        let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+        vm.addUserMessage(content: "Background job", images: [])
+        vm.startNewStreamingResponse()
+
+        let syncStart = Date()
+        let lastActivity = syncStart.addingTimeInterval(-0.10) // 1/3 of 300ms elapsed -> deadline at +200ms
+        let ev = makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("Working...")]))
+        try await reconnectAndSync(
+            appVM: h.appVM,
+            serverId: h.serverId,
+            conn: conn2,
+            syncResult: .object([
+                "instanceId": .string("inst-td6-41"),
+                "materializedSessionIds": .array([.string(sid)]),
+                "sessions": .array([
+                    .object([
+                        "sessionId": .string(sid),
+                        "lastActivityAt": .string(iso8601String(lastActivity)),
+                        "latestTurn": .object([
+                            "turnId": .string("t-active-tool-41"),
+                            "status": .string("completed"),
+                            "stopReason": .string("end_turn"),
+                            "hasUnresolvedToolCalls": .bool(true),
+                            "lastSeq": .int(1),
+                            "events": .array([.object(["seq": .int(1), "method": .string("session/update"), "params": ev])])
+                        ])
+                    ])
+                ])
+            ])
+        )
+
+        // Halfway through remaining 200ms (~90ms): lower bound check -> MUST still be streaming!
+        try await Task.sleep(nanoseconds: 90_000_000)
+        XCTAssertTrue(vm.isStreaming, "AC-41 lower bound: must NOT prematurely kill active background tool before deadline")
+
+        // Inject late usage_update -> reschedule MUST stay capped by original absolute deadline!
+        let lateUsage = makeSessionUpdateNotification(
+            sessionId: sid,
+            kind: "usage_update",
+            extraUpdateFields: ["used": .int(500), "size": .int(10000)]
+        )
+        h.appVM.syncCoordinator.processLiveChatUpdate(lateUsage, serverId: h.serverId)
+
+        // Wait until settled and verify it did NOT reset back to a fresh 300ms (which would finish >= 390ms)
+        try await waitUntil(timeout: 1.0) { !vm.isStreaming }
+        let settledElapsed = Date().timeIntervalSince(syncStart)
+        XCTAssertLessThan(
+            settledElapsed,
+            0.35,
+            "AC-41 upper bound: late usage_update must NOT reset timer to full activeToolNs (settled in \(settledElapsed)s)"
+        )
+    }
+
+    func testAC42_MissingTimestampAndClockSkewFallbackToFullActiveToolWindow() async throws {
+        let delays = ACPSessionViewModel.PassiveStreamingSettleDelays(
+            usageAfterMessageNs: 40_000_000,
+            messageNs: 80_000_000,
+            thoughtOrCompletedToolNs: 120_000_000,
+            activeToolNs: 240_000_000
+        )
+
+        for scenario in ["nil_timestamp", "future_clock_skew"] {
+            let conn1 = ScriptedWebSocketConnection()
+            let conn2 = ScriptedWebSocketConnection()
+            let h = makeV5Harness(
+                suitePrefix: "V5_TD6_AC42_\(scenario)",
+                host: "127.0.0.1:18342",
+                connections: [conn1],
+                passiveSettleDelays: delays,
+                nowProvider: { Date() }
+            )
+            defer { UserDefaults.standard.removePersistentDomain(forName: h.suite) }
+            try await completeInitialSyncEmpty(appVM: h.appVM, conn: conn1, instanceId: "inst-td6-42-\(scenario)")
+
+            let sid = "sess-td6-42-\(scenario)"
+            h.serverVM.setActiveSession(sid)
+            let vm = try XCTUnwrap(h.serverVM.currentSessionViewModel)
+            vm.addUserMessage(content: "Job", images: [])
+            vm.startNewStreamingResponse()
+
+            let ev = makeSessionUpdateNotification(sessionId: sid, kind: "agent_message_chunk", content: .object(["type": .string("text"), "text": .string("Running")]))
+            var sessionObj: [String: ACP.Value] = [
+                "sessionId": .string(sid),
+                "latestTurn": .object([
+                    "turnId": .string("t-42-\(scenario)"),
+                    "status": .string("completed"),
+                    "stopReason": .string("end_turn"),
+                    "hasUnresolvedToolCalls": .bool(true),
+                    "lastSeq": .int(1),
+                    "events": .array([.object(["seq": .int(1), "params": ev])])
+                ])
+            ]
+            if scenario == "future_clock_skew" {
+                sessionObj["lastActivityAt"] = .string(iso8601String(Date().addingTimeInterval(30)))
+            }
+
+            try await reconnectAndSync(
+                appVM: h.appVM,
+                serverId: h.serverId,
+                conn: conn2,
+                syncResult: .object([
+                    "instanceId": .string("inst-td6-42-\(scenario)"),
+                    "materializedSessionIds": .array([.string(sid)]),
+                    "sessions": .array([.object(sessionObj)])
+                ])
+            )
+
+            // At 50% of activeToolNs (120ms), must still be streaming (did not prematurely stop)
+            try await Task.sleep(nanoseconds: 120_000_000)
+            XCTAssertTrue(vm.isStreaming, "AC-42 (\(scenario)): must fall back to full activeToolNs without premature settle")
+
+            // After full activeToolNs passes, settles cleanly
+            try await waitUntil(timeout: 1.0) { !vm.isStreaming }
+        }
+    }
 }
 
 private extension Result where Success == WebSocketEvent, Failure == Error {

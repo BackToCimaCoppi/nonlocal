@@ -563,4 +563,147 @@ final class SessionPruneAndInfoTests: XCTestCase {
         XCTAssertEqual(appVM.activeViewingSessionId, "SAME_ID")
         XCTAssertTrue(vmA.sessionSummaries.contains { $0.id == "SAME_ID" } || storage.fetchSessions(forServerId: serverA.id).contains { $0.sessionId == "SAME_ID" })
     }
+
+    // MARK: - V5_TD2_SessionInfoNonOptionalServerIdTests (AC-48)
+
+    func testAC48_SessionInfoSheetRoutesStrictlyToExplicitNonOptionalServerIdAndPassesStaticAudit() async throws {
+        final class RoutingSocket: WebSocketConnection, @unchecked Sendable {
+            private let lock = NSLock()
+            private var queue: [WebSocketEvent] = []
+            private var cont: CheckedContinuation<WebSocketEvent, Error>?
+            var sentMethods: [String] = []
+            var onSend: ((String) -> Void)?
+
+            func connect(headers: [String: String]) async throws {}
+            func send(text: String) async throws {
+                lock.lock()
+                if let data = text.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let method = obj["method"] as? String {
+                    sentMethods.append(method)
+                }
+                let cb = onSend
+                lock.unlock()
+                cb?(text)
+            }
+            func receive() async throws -> WebSocketEvent {
+                try await withCheckedThrowingContinuation { c in
+                    lock.lock()
+                    if !queue.isEmpty {
+                        let ev = queue.removeFirst()
+                        lock.unlock()
+                        c.resume(returning: ev)
+                    } else {
+                        cont = c
+                        lock.unlock()
+                    }
+                }
+            }
+            func close() async {
+                lock.lock()
+                let c = cont
+                cont = nil
+                lock.unlock()
+                c?.resume(returning: .closed(WebSocketCloseReason(code: 1000, reason: nil)))
+            }
+            func ping() async throws {}
+            func enqueueResponse(id: ACP.ID, result: ACP.Value) throws {
+                let wire = ACPWireMessage.response(.init(id: id, result: result))
+                let data = try JSONEncoder().encode(wire)
+                let ev = WebSocketEvent.text(String(decoding: data, as: UTF8.self))
+                lock.lock()
+                if let c = cont {
+                    cont = nil
+                    lock.unlock()
+                    c.resume(returning: ev)
+                } else {
+                    queue.append(ev)
+                    lock.unlock()
+                }
+            }
+        }
+        final class SingleProvider: WebSocketProviding, @unchecked Sendable {
+            let socket: RoutingSocket
+            init(_ socket: RoutingSocket) { self.socket = socket }
+            func makeConnection(url: URL) -> WebSocketConnection { socket }
+        }
+
+        let storage = SessionStorage.inMemory()
+        let suite = "V5_TD2_AC48.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let serverA = ACPServerConfiguration(id: UUID(), name: "A", scheme: "ws", host: "127.0.0.1:19481", token: "ta", workingDirectory: "/a")
+        let serverB = ACPServerConfiguration(id: UUID(), name: "B", scheme: "ws", host: "127.0.0.1:19482", token: "tb", workingDirectory: "/b")
+        storage.saveServer(serverA)
+        storage.saveServer(serverB)
+
+        let appVM = AppViewModel(
+            storage: storage,
+            defaults: defaults,
+            shouldStartNetworkMonitoring: false,
+            shouldConnectOnStartup: false
+        )
+        // Selected server is A (disconnected), while target session belongs to B (connected)
+        appVM.selectServer(serverA.id)
+        XCTAssertEqual(appVM.selectedServerId, serverA.id)
+        XCTAssertEqual(appVM.connectionState(for: serverA.id), .disconnected)
+
+        let sockA = RoutingSocket()
+        let sockB = RoutingSocket()
+        sockB.onSend = { text in
+            guard let data = text.data(using: .utf8),
+                  let wire = try? JSONDecoder().decode(ACPWireMessage.self, from: data),
+                  case .request(let req) = wire,
+                  req.method == NonlocalMethods.sessionInfo else { return }
+            try? sockB.enqueueResponse(id: req.id, result: .object([
+                "sessionId": .string("sess-on-B"),
+                "displayTitle": .string("Title From B"),
+                "upstreamTitle": .string("Upstream B"),
+                "cwd": .string("/b"),
+                "subagents": .array([]),
+            ]))
+        }
+        let serviceB = ACPService(
+            client: ACPClient(
+                configuration: .init(endpoint: URL(string: "ws://127.0.0.1:19482")!, pingInterval: nil),
+                socketProvider: SingleProvider(sockB)
+            )
+        )
+        try await serviceB.connect()
+        appVM.setServiceForTesting(serviceB, for: serverB.id)
+        XCTAssertEqual(appVM.connectionState(for: serverB.id), .connected)
+
+        // Construct SessionInfoSheet with compile-time non-optional serverId: UUID
+        let sheet = SessionInfoSheet(
+            model: appVM,
+            sessionId: "sess-on-B",
+            localTitle: "Local",
+            localCwd: "/b",
+            serverId: serverB.id
+        )
+        let explicitNonOptionalId: UUID = sheet.serverId
+        XCTAssertEqual(explicitNonOptionalId, serverB.id)
+
+        let fetched = await sheet.fetchRemoteSessionInfoIfConnected()
+        XCTAssertEqual(fetched?.displayTitle, "Title From B", "AC-48: must query server B even when selectedServerId == A is disconnected")
+        XCTAssertEqual(sockB.sentMethods.filter { $0 == NonlocalMethods.sessionInfo }.count, 1)
+        XCTAssertEqual(sockA.sentMethods.count, 0, "AC-48: server A must receive 0 calls")
+
+        await serviceB.disconnect()
+
+        // Static regex audit on SessionInfoSheet.swift
+        let sheetURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Agmente/SessionInfoSheet.swift")
+        let source = try String(contentsOf: sheetURL, encoding: .utf8)
+        XCTAssertTrue(source.contains("let serverId: UUID"), "AC-48: SessionInfoSheet.serverId must be non-optional UUID")
+        XCTAssertFalse(source.contains("serverId: UUID?"), "AC-48: SessionInfoSheet.serverId must not be optional")
+        XCTAssertFalse(source.contains("model.selectedServer"), "AC-48: SessionInfoSheet.swift must not reference model.selectedServer")
+        XCTAssertNil(
+            source.range(of: #"model\.connectionState(?!\s*\(for:)"#, options: .regularExpression),
+            "AC-48: SessionInfoSheet.swift must not read unscoped model.connectionState"
+        )
+    }
 }

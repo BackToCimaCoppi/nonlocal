@@ -4134,6 +4134,58 @@
         }
       }
     },
+    "Delete Failed Message": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fehlgeschlagene Nachricht löschen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Failed Message"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eliminar mensaje fallido"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supprimer le message échoué"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "실패한 메시지 삭제"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Удалить неотправленное сообщение"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除失败消息"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除失敗訊息"
+          }
+        }
+      }
+    },
     "Delete Local Session": {
       "localizations": {
         "de": {
@@ -8604,6 +8656,110 @@
           "stringUnit": {
             "state": "translated",
             "value": "Mermaid 語法錯誤"
+          }
+        }
+      }
+    },
+    "Message and images exceed the 12 MB size limit. Please remove some images and try again.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nachricht und Bilder überschreiten das Limit von 12 MB. Entferne einige Bilder und versuche es erneut."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message and images exceed the 12 MB size limit. Please remove some images and try again."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El mensaje y las imágenes superan el límite de 12 MB. Elimina algunas imágenes e inténtalo de nuevo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le message et les images dépassent la limite de 12 Mo. Supprimez quelques images et réessayez."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메시지와 이미지 크기가 12 MB 제한을 초과했습니다. 일부 이미지를 제거하고 다시 시도해 주세요."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Размер сообщения и изображений превышает лимит 12 МБ. Удалите часть изображений и повторите попытку."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息与图片总大小超过 12 MB 限制，请移除部分图片后重试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "訊息與圖片總大小超過 12 MB 限制，請移除部分圖片後再試。"
+          }
+        }
+      }
+    },
+    "Message exceeded the server size limit. Please remove some images and try again.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Nachricht hat das Größenlimit des Servers überschritten. Entferne einige Bilder und versuche es erneut."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message exceeded the server size limit. Please remove some images and try again."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El mensaje superó el límite de tamaño del servidor. Elimina algunas imágenes e inténtalo de nuevo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le message a dépassé la limite de taille du serveur. Supprimez quelques images et réessayez."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메시지가 서버 크기 제한을 초과했습니다. 일부 이미지를 제거하고 다시 시도해 주세요."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Размер сообщения превысил лимит сервера. Удалите часть изображений и повторите попытку."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息大小超过服务器限制，请移除部分图片后重试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "訊息大小超過伺服器限制，請移除部分圖片後再試。"
           }
         }
       }
@@ -19032,6 +19188,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "您仍可以連線並開啟現有執行緒。新執行緒將不會有預設工作目錄。"
+          }
+        }
+      }
+    },
+    "[Image]": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "[Bild]"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "[Image]"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "[Imagen]"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "[Image]"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "[이미지]"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "[Изображение]"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "[图片]"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "[圖片]"
           }
         }
       }

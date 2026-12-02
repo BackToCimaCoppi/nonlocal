@@ -420,6 +420,15 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
         quotaManager.selectedServerIdProvider = { [weak self] in self?.selectedServerId }
         quotaManager.serviceProvider = { [weak self] sid in self?.service(for: sid) }
         quotaManager.endpointSignatureProvider = { [weak self] sid in self?.endpointSignature(for: sid) ?? sid.uuidString }
+        quotaManager.canSendQuotaRPCProvider = { [weak self] sid in
+            guard let self else { return false }
+            return (self.serverViewModels[sid]?.hasCompletedNonlocalSync == true)
+                && !self.hasInitialSyncPending(for: sid)
+                && !self.isProtocolIncompatible(for: sid)
+        }
+        quotaManager.allServerIdsProvider = { [weak self] in
+            self?.servers.map(\.id) ?? []
+        }
         quotaManager.onChange = { [weak self] in self?.objectWillChange.send() }
 
         syncCoordinator.serviceProvider = { [weak self] sid in self?.service(for: sid) }
@@ -1002,7 +1011,7 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
         }
         bindService(activeService, to: serverId)
         probeHomePathIfNeeded(for: serverId, service: activeService)
-        quotaManager.triggerRefreshIfNeeded(for: serverId, service: activeService)
+        quotaManager.warmFetchIfNeeded(for: serverId, service: activeService)
         serverViewModels[serverId]?.fetchSessionList(force: false)
 
         if selectedServerId == serverId {

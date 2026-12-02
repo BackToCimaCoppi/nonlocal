@@ -715,4 +715,452 @@ final class QuotaUsageTests: XCTestCase {
         XCTAssertEqual(expiredStrings.count, 4)
         XCTAssertGreaterThanOrEqual(relStrings.count, 3)
     }
+
+    // MARK: - V5_TD3_BackoffErrorRefreshAndSyncGateTests (AC-43, AC-64, AC-44, AC-45, AC-46, AC-47)
+
+    func testAC43_OnlineBoundErrorSchedulesFull180sBackoffAndPreservesSnapshot() async throws {
+        let defaults = makeIsolatedDefaults()
+        let persistence = PersistenceController(inMemory: true)
+        let storage = SessionStorage(container: persistence.container)
+        let now = QuotaUsageMerger.parseISO8601("2026-11-19T12:10:00Z")!
+        let clock = VirtualQuotaClock(start: now)
+
+        let sock = QuotaScriptedSocket()
+        sock.onSend = { text in
+            guard let data = text.data(using: .utf8),
+                  let wire = try? JSONDecoder().decode(ACPWireMessage.self, from: data),
+                  case .request(let req) = wire,
+                  req.method == NonlocalMethods.usage else { return }
+            try? sock.enqueueRPCError(id: req.id, code: -32601, message: "Method not found")
+        }
+
+        let model = AppViewModel(
+            storage: storage,
+            defaults: defaults,
+            shouldStartNetworkMonitoring: false,
+            shouldConnectOnStartup: false,
+            quotaClock: clock
+        )
+        model.addServer(name: "Mini", scheme: "ws", host: "127.0.0.1:18843", token: "tok", workingDirectory: "~")
+        let serverId = try XCTUnwrap(model.selectedServerId)
+
+        // Seed stale snapshot (> 180s old)
+        let staleSnapshot = makeSampleUsage(fetchedAt: "2026-11-19T12:00:00Z", ageSeconds: 600, ttlSeconds: 180)
+        let store = QuotaUsageStore(defaults: defaults)
+        store.save(.init(hasConfirmedQuotaSupport: true, snapshot: staleSnapshot), for: serverId)
+        model.quotaManager.hydrate(for: model.servers)
+
+        let service = ACPService(
+            client: ACPClient(
+                configuration: .init(endpoint: URL(string: "ws://127.0.0.1:18843")!, pingInterval: nil),
+                socketProvider: QuotaScriptedSocketProvider([sock])
+            )
+        )
+        try await service.connect()
+        model.setServiceForTesting(service, for: serverId)
+        model.bindService(service, to: serverId)
+
+        await model.performQuotaFetch(for: serverId, service: service)
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        XCTAssertEqual(model.quotaSnapshotByServer[serverId], staleSnapshot, "AC-43: cached snapshot must be preserved on -32601")
+        XCTAssertEqual(clock.sleepIntervals.last, 180.0, "AC-43: online bound error must schedule exact full ttlSeconds (180s) backoff, never 1.0s loop")
+
+        model.cancelQuotaRefreshTimer()
+        await service.disconnect()
+    }
+
+    func testAC64_DisconnectedUnboundErrorPreservesSnapshotAndSchedulesZeroZombieTimers() async throws {
+        let defaults = makeIsolatedDefaults()
+        let persistence = PersistenceController(inMemory: true)
+        let storage = SessionStorage(container: persistence.container)
+        let now = QuotaUsageMerger.parseISO8601("2026-11-19T12:10:00Z")!
+        let clock = VirtualQuotaClock(start: now)
+
+        let sock = QuotaScriptedSocket()
+        var pendingUsageReceived = false
+        sock.onSend = { text in
+            guard let data = text.data(using: .utf8),
+                  let wire = try? JSONDecoder().decode(ACPWireMessage.self, from: data),
+                  case .request(let req) = wire,
+                  req.method == NonlocalMethods.usage else { return }
+            pendingUsageReceived = true
+        }
+
+        let model = AppViewModel(
+            storage: storage,
+            defaults: defaults,
+            shouldStartNetworkMonitoring: false,
+            shouldConnectOnStartup: false,
+            quotaClock: clock
+        )
+        model.addServer(name: "Mini", scheme: "ws", host: "127.0.0.1:18864", token: "tok", workingDirectory: "~")
+        let serverId = try XCTUnwrap(model.selectedServerId)
+
+        let staleSnapshot = makeSampleUsage(fetchedAt: "2026-11-19T12:00:00Z", ageSeconds: 600, ttlSeconds: 180)
+        QuotaUsageStore(defaults: defaults).save(.init(hasConfirmedQuotaSupport: true, snapshot: staleSnapshot), for: serverId)
+        model.quotaManager.hydrate(for: model.servers)
+
+        let service = ACPService(
+            client: ACPClient(
+                configuration: .init(endpoint: URL(string: "ws://127.0.0.1:18864")!, pingInterval: nil),
+                socketProvider: QuotaScriptedSocketProvider([sock])
+            )
+        )
+        try await service.connect()
+        model.setServiceForTesting(service, for: serverId)
+        model.bindService(service, to: serverId)
+
+        let sleepCountBefore = clock.sleepIntervals.count
+        let fetchTask = Task { @MainActor in
+            await model.performQuotaFetch(for: serverId, service: service)
+        }
+        for _ in 0..<50 where !pendingUsageReceived {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(pendingUsageReceived)
+
+        // Simulate real disconnect unbinding slot before fetch completes
+        model.setServiceForTesting(nil)
+        await service.disconnect()
+        await fetchTask.value
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        XCTAssertEqual(model.quotaSnapshotByServer[serverId], staleSnapshot, "AC-64: cached snapshot must be preserved on disconnect")
+        XCTAssertEqual(clock.sleepIntervals.count, sleepCountBefore, "AC-64: unbound disconnected server must schedule ZERO zombie timers")
+    }
+
+    func testAC44_StaleErrorSnapshotByAgeOrFetchedAtEnforcesFull180sBackoffAndPreservesReadings() async throws {
+        let defaults = makeIsolatedDefaults()
+        let persistence = PersistenceController(inMemory: true)
+        let storage = SessionStorage(container: persistence.container)
+        let now = QuotaUsageMerger.parseISO8601("2026-11-19T12:10:00Z")!
+        let clock = VirtualQuotaClock(start: now)
+
+        var mode = "ageSeconds"
+        let sock = QuotaScriptedSocket()
+        sock.onSend = { text in
+            guard let data = text.data(using: .utf8),
+                  let wire = try? JSONDecoder().decode(ACPWireMessage.self, from: data),
+                  case .request(let req) = wire,
+                  req.method == NonlocalMethods.usage else { return }
+            let errObj: ACP.Value = .object([
+                "code": .string("cooldown"),
+                "message": .string("Upstream rate limited"),
+                "failedAt": .string("2026-11-19T12:09:50Z"),
+            ])
+            var resultObj: [String: ACP.Value] = [
+                "fetchedAt": .string("2026-11-19T12:00:00Z"),
+                "ttlSeconds": .int(180),
+                "refreshing": .bool(false),
+                "lastError": errObj,
+                "groups": .array([]),
+            ]
+            if mode == "ageSeconds" {
+                resultObj["ageSeconds"] = .int(200)
+            }
+            try? sock.enqueueResponse(id: req.id, result: .object(resultObj))
+        }
+
+        let model = AppViewModel(
+            storage: storage,
+            defaults: defaults,
+            shouldStartNetworkMonitoring: false,
+            shouldConnectOnStartup: false,
+            quotaClock: clock
+        )
+        model.addServer(name: "Mini", scheme: "ws", host: "127.0.0.1:18844", token: "tok", workingDirectory: "~")
+        let serverId = try XCTUnwrap(model.selectedServerId)
+
+        let baseline = makeSampleUsage(fetchedAt: "2026-11-19T12:00:00Z", ageSeconds: 10, ttlSeconds: 180)
+        QuotaUsageStore(defaults: defaults).save(.init(hasConfirmedQuotaSupport: true, snapshot: baseline), for: serverId)
+        model.quotaManager.hydrate(for: model.servers)
+
+        let service = ACPService(
+            client: ACPClient(
+                configuration: .init(endpoint: URL(string: "ws://127.0.0.1:18844")!, pingInterval: nil),
+                socketProvider: QuotaScriptedSocketProvider([sock])
+            )
+        )
+        try await service.connect()
+        model.setServiceForTesting(service, for: serverId)
+        model.bindService(service, to: serverId)
+
+        // Branch 1: stale via ageSeconds == 200 >= 180
+        mode = "ageSeconds"
+        await model.performQuotaFetch(for: serverId, service: service)
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let snap1 = try XCTUnwrap(model.quotaSnapshotByServer[serverId])
+        XCTAssertEqual(snap1.groups, baseline.groups, "AC-44 (age): must preserve existing groups")
+        XCTAssertEqual(snap1.fetchedAt, baseline.fetchedAt, "AC-44 (age): must preserve existing fetchedAt")
+        XCTAssertEqual(snap1.tier, baseline.tier, "AC-44 (age): must preserve existing tier")
+        XCTAssertEqual(snap1.lastError?.code, "cooldown")
+        XCTAssertEqual(model.connectionUsageStateByServer[serverId], .supported)
+        XCTAssertEqual(clock.sleepIntervals.last, 180.0, "AC-44 (age): stale error snapshot must back off full 180s, not 1.0s")
+
+        // Branch 2: stale via expired fetchedAt (ageSeconds omitted)
+        mode = "fetchedAt"
+        await model.performQuotaFetch(for: serverId, service: service)
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let snap2 = try XCTUnwrap(model.quotaSnapshotByServer[serverId])
+        XCTAssertEqual(snap2.groups, baseline.groups, "AC-44 (fetchedAt): must preserve existing groups")
+        XCTAssertEqual(snap2.fetchedAt, baseline.fetchedAt)
+        XCTAssertEqual(snap2.tier, baseline.tier)
+        XCTAssertEqual(snap2.lastError?.code, "cooldown")
+        XCTAssertEqual(model.connectionUsageStateByServer[serverId], .supported)
+        XCTAssertEqual(clock.sleepIntervals.last, 180.0, "AC-44 (fetchedAt): stale error snapshot must back off full 180s, not 1.0s")
+
+        model.cancelQuotaRefreshTimer()
+        await service.disconnect()
+    }
+
+    func testAC45_NeedsRefreshTreatsNonNilLastErrorIncludingEmptyMessageAsNeedingRefresh() {
+        let now = QuotaUsageMerger.parseISO8601("2026-11-19T12:00:30Z")!
+
+        let withEmptyMessageError = makeSampleUsage(
+            fetchedAt: "2026-11-19T12:00:00Z",
+            ageSeconds: 30,
+            ttlSeconds: 180,
+            lastError: NonlocalUsageError(code: "ERR", message: "")
+        )
+        XCTAssertTrue(
+            QuotaUsageMerger.needsRefresh(snapshot: withEmptyMessageError, now: now),
+            "AC-45: non-nil NonlocalUsageError with empty message must return true"
+        )
+
+        let withoutError = makeSampleUsage(
+            fetchedAt: "2026-11-19T12:00:00Z",
+            ageSeconds: 30,
+            ttlSeconds: 180,
+            lastError: nil
+        )
+        XCTAssertFalse(
+            QuotaUsageMerger.needsRefresh(snapshot: withoutError, now: now),
+            "AC-45: fresh snapshot with lastError == nil must return false"
+        )
+    }
+
+    func testAC46_BackgroundWarmFetchBlockedWhenAnyOfThreeSyncGatesIsUnmet() async throws {
+        let defaults = makeIsolatedDefaults()
+        let persistence = PersistenceController(inMemory: true)
+        let storage = SessionStorage(container: persistence.container)
+        let clock = VirtualQuotaClock(start: QuotaUsageMerger.parseISO8601("2026-11-19T12:00:00Z")!)
+
+        let sockA = QuotaScriptedSocket()
+        let sockB = QuotaScriptedSocket()
+        var usageRequestsB = 0
+        sockB.onSend = { text in
+            guard let data = text.data(using: .utf8),
+                  let wire = try? JSONDecoder().decode(ACPWireMessage.self, from: data),
+                  case .request(let req) = wire,
+                  req.method == NonlocalMethods.usage else { return }
+            usageRequestsB += 1
+        }
+
+        let model = AppViewModel(
+            storage: storage,
+            defaults: defaults,
+            shouldStartNetworkMonitoring: false,
+            shouldConnectOnStartup: false,
+            quotaClock: clock
+        )
+        model.addServer(name: "Server A", scheme: "ws", host: "127.0.0.1:18846", token: "ta", workingDirectory: "~")
+        let idA = model.servers[0].id
+        model.addServer(name: "Server B", scheme: "ws", host: "127.0.0.1:18847", token: "tb", workingDirectory: "~")
+        let idB = model.servers[1].id
+        model.selectServer(idA)
+
+        let serviceA = ACPService(client: ACPClient(configuration: .init(endpoint: URL(string: "ws://127.0.0.1:18846")!, pingInterval: nil), socketProvider: QuotaScriptedSocketProvider([sockA])))
+        let serviceB = ACPService(client: ACPClient(configuration: .init(endpoint: URL(string: "ws://127.0.0.1:18847")!, pingInterval: nil), socketProvider: QuotaScriptedSocketProvider([sockB])))
+        try await serviceA.connect()
+        try await serviceB.connect()
+        model.setServiceForTesting(serviceA, for: idA)
+        model.setServiceForTesting(serviceB, for: idB)
+        let vmB = try XCTUnwrap(model.serverViewModels[idB])
+
+        // 1. hasCompletedNonlocalSync == false
+        XCTAssertFalse(vmB.hasCompletedNonlocalSync)
+        model.quotaManager.handleScenePhaseChanged(.inactive)
+        model.quotaManager.handleScenePhaseChanged(.active)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(usageRequestsB, 0, "AC-46 (gate 1): must send 0 usage RPCs when hasCompletedNonlocalSync == false")
+
+        // 2. hasCompletedNonlocalSync == true, but hasInitialSyncPending == true
+        vmB.markNonlocalSyncCompleted()
+        model.syncCoordinator.isSyncingByServer[idB] = true
+        model.quotaManager.handleScenePhaseChanged(.inactive)
+        model.quotaManager.handleScenePhaseChanged(.active)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(usageRequestsB, 0, "AC-46 (gate 2): must send 0 usage RPCs when hasInitialSyncPending == true")
+        model.syncCoordinator.isSyncingByServer[idB] = false
+
+        // 3. isProtocolIncompatible == true
+        model.connectionPool.markProtocolIncompatible(serverId: idB, message: "Incompatible")
+        model.quotaManager.handleScenePhaseChanged(.inactive)
+        model.quotaManager.handleScenePhaseChanged(.active)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(usageRequestsB, 0, "AC-46 (gate 3): must send 0 usage RPCs when isProtocolIncompatible == true")
+
+        model.cancelQuotaRefreshTimer()
+        await serviceA.disconnect()
+        await serviceB.disconnect()
+    }
+
+    func testAC47_BackgroundWarmFetchInFlightDedupNoBgPollingPushAbsorptionAndSelectTimerMigration() async throws {
+        let defaults = makeIsolatedDefaults()
+        let persistence = PersistenceController(inMemory: true)
+        let storage = SessionStorage(container: persistence.container)
+        let start = QuotaUsageMerger.parseISO8601("2026-11-19T12:00:00Z")!
+        let clock = VirtualQuotaClock(start: start)
+
+        let sockA = QuotaScriptedSocket()
+        let sockB = QuotaScriptedSocket()
+        var usageRequestsA = 0
+        var usageRequestsB = 0
+        var heldUsageRequestIdB: ACP.ID?
+        var holdFirstUsageOnB = true
+
+        sockA.onSend = { text in
+            guard let data = text.data(using: .utf8),
+                  let wire = try? JSONDecoder().decode(ACPWireMessage.self, from: data),
+                  case .request(let req) = wire else { return }
+            if req.method == NonlocalMethods.usage {
+                usageRequestsA += 1
+                try? sockA.enqueueResponse(id: req.id, result: .object([
+                    "fetchedAt": .string("2026-11-19T12:00:00Z"),
+                    "ageSeconds": .int(0),
+                    "ttlSeconds": .int(180),
+                    "refreshing": .bool(false),
+                    "groups": .array([]),
+                ]))
+            }
+        }
+        sockB.onSend = { text in
+            guard let data = text.data(using: .utf8),
+                  let wire = try? JSONDecoder().decode(ACPWireMessage.self, from: data),
+                  case .request(let req) = wire else { return }
+            if req.method == NonlocalMethods.sessionSync {
+                try? sockB.enqueueResponse(id: req.id, result: .object([
+                    "instanceId": .string("inst-B-ac47"),
+                    "materializedSessionIds": .array([]),
+                    "sessions": .array([]),
+                ]))
+                return
+            }
+            if req.method == NonlocalMethods.usage {
+                usageRequestsB += 1
+                if holdFirstUsageOnB {
+                    holdFirstUsageOnB = false
+                    heldUsageRequestIdB = req.id
+                } else {
+                    try? sockB.enqueueResponse(id: req.id, result: .object([
+                        "fetchedAt": .string("2026-11-19T12:06:00Z"),
+                        "ageSeconds": .int(0),
+                        "ttlSeconds": .int(180),
+                        "refreshing": .bool(false),
+                        "tier": .object(["name": .string("B-Polled"), "id": .string("b-polled")]),
+                        "groups": .array([]),
+                    ]))
+                }
+            }
+        }
+
+        let model = AppViewModel(
+            storage: storage,
+            defaults: defaults,
+            shouldStartNetworkMonitoring: false,
+            shouldConnectOnStartup: false,
+            quotaClock: clock
+        )
+        model.addServer(name: "Server A", scheme: "ws", host: "127.0.0.1:18848", token: "ta", workingDirectory: "~")
+        let idA = model.servers[0].id
+        model.addServer(name: "Server B", scheme: "ws", host: "127.0.0.1:18849", token: "tb", workingDirectory: "~")
+        let idB = model.servers[1].id
+        model.selectServer(idA)
+
+        let serviceA = ACPService(client: ACPClient(configuration: .init(endpoint: URL(string: "ws://127.0.0.1:18848")!, pingInterval: nil), socketProvider: QuotaScriptedSocketProvider([sockA])))
+        let serviceB = ACPService(client: ACPClient(configuration: .init(endpoint: URL(string: "ws://127.0.0.1:18849")!, pingInterval: nil), socketProvider: QuotaScriptedSocketProvider([sockB])))
+        try await serviceA.connect()
+        try await serviceB.connect()
+        model.setServiceForTesting(serviceA, for: idA)
+        model.setServiceForTesting(serviceB, for: idB)
+
+        // Start foreground timer on A so we can prove migration later
+        await model.performQuotaFetch(for: idA, service: serviceA)
+        XCTAssertEqual(usageRequestsA, 1)
+
+        // 1. Trigger real nonlocal/sync on background Server B -> onSyncSucceeded (SH-3) fires warm-fetch (held in-flight!)
+        _ = model.beginInitialSyncIfNeeded(for: idB)
+        for _ in 0..<80 where heldUsageRequestIdB == nil {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let firstReqIdB = try XCTUnwrap(heldUsageRequestIdB, "AC-47 (SH-3): onSyncSucceeded must fire background warm-fetch on B")
+        XCTAssertEqual(usageRequestsB, 1)
+
+        // While first usage RPC on B is STILL suspended in-flight, trigger .inactive -> .active
+        model.quotaManager.handleScenePhaseChanged(.inactive)
+        model.quotaManager.handleScenePhaseChanged(.active)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(usageRequestsB, 1, "AC-47: isFetchInFlightByServer must prevent duplicate concurrent warm-fetch")
+
+        // Release suspended response for B
+        try sockB.enqueueResponse(id: firstReqIdB, result: .object([
+            "fetchedAt": .string("2026-11-19T12:00:00Z"),
+            "ageSeconds": .int(0),
+            "ttlSeconds": .int(180),
+            "refreshing": .bool(false),
+            "tier": .object(["name": .string("B-Warm"), "id": .string("b-warm")]),
+            "groups": .array([]),
+        ]))
+        for _ in 0..<80 where model.quotaSnapshotByServer[idB]?.tier?.name != "B-Warm" {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(model.quotaSnapshotByServer[idB]?.tier?.name, "B-Warm")
+
+        // 2. Advance virtual clock > 360s -> background B MUST have 0 extra timer polls, yet still absorbs push
+        clock.advance(by: 400.0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(usageRequestsB, 1, "AC-47: background server B must NEVER start a periodic polling timer")
+
+        let pushB = makeSampleUsage(fetchedAt: "2026-11-19T12:06:30Z", ageSeconds: 0, ttlSeconds: 180, tier: .init(name: "B-Push", id: "b-push"))
+        model.handleNonlocalUsageUpdated(pushB, from: serviceB)
+        XCTAssertEqual(model.quotaSnapshotByServer[idB]?.tier?.name, "B-Push")
+
+        // 3. Switch selected server to B -> cancels A timer and starts B's 3-minute foreground timer
+        let requestsABeforeSwitch = usageRequestsA
+        model.selectServer(idB)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        // Fresh push on B -> 0 immediate fetch, starts 180s timer on B
+        XCTAssertEqual(usageRequestsB, 1)
+
+        clock.advance(by: 180.0)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(usageRequestsB, 2, "AC-47: selecting B must start B's 3-minute foreground poll timer")
+        XCTAssertEqual(usageRequestsA, requestsABeforeSwitch, "AC-47: selecting B must cancel old timer on A")
+
+        // 4. Standalone .inactive -> .active warm-fetch when background server has passed gates & needs refresh (lastError != nil)
+        model.selectServer(idA)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let errPushB = makeSampleUsage(
+            fetchedAt: "2026-11-19T12:09:30Z",
+            ageSeconds: 5,
+            ttlSeconds: 180,
+            tier: .init(name: "B-Push", id: "b-push"),
+            lastError: NonlocalUsageError(code: "ERR", message: "")
+        )
+        model.handleNonlocalUsageUpdated(errPushB, from: serviceB)
+        let countBBeforeForeground = usageRequestsB
+        model.quotaManager.handleScenePhaseChanged(.inactive)
+        model.quotaManager.handleScenePhaseChanged(.active)
+        for _ in 0..<80 where usageRequestsB == countBBeforeForeground {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(usageRequestsB, countBBeforeForeground + 1, "AC-47: .inactive -> .active must warm-fetch gated background server when lastError != nil")
+
+        model.cancelQuotaRefreshTimer()
+        await serviceA.disconnect()
+        await serviceB.disconnect()
+    }
 }

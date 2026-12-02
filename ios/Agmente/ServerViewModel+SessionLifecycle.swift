@@ -683,16 +683,25 @@ extension ServerViewModel {
             return false
         }
 
+        // TD-7: Synchronous 12 MB payload size gate before mutating chatMessages or spawning async send Task
         let initialSessionId = sessionId
+        var targetSessionId = initialSessionId
+        var targetVM = sessionViewModel(for: targetSessionId)
+        if ImageProcessor.estimatedPromptPayloadBytes(text: prompt, images: images) > ImageProcessor.maxPromptPayloadBytes {
+            targetVM.payloadSizeErrorMessage = AppLocalization.localized(
+                "Message and images exceed the 12 MB size limit. Please remove some images and try again."
+            )
+            appendClosure("Prompt rejected: estimated payload exceeds 12 MB limit")
+            return false
+        }
+        targetVM.clearPayloadSizeError()
+
         if !pendingLocalSessions.contains(initialSessionId) {
             manuallyCancelledSessionIds.remove(initialSessionId)
             sessionsAwaitingServerTimestamp.insert(initialSessionId)
             unreadTracker.recordPendingServerTimeAbsorption(initialSessionId, forServerId: id, storage: storage)
             bumpSessionTimestamp(sessionId: initialSessionId)
         }
-
-        var targetSessionId = initialSessionId
-        var targetVM = sessionViewModel(for: targetSessionId)
 
         // End any prior streaming assistant message on the originating session
         targetVM.abandonStreamingMessage()
@@ -802,7 +811,7 @@ extension ServerViewModel {
                 return
             }
 
-            // Handle session re-materialization if needed via session/load
+            // Handle session re-materialization if needed via session/load (TD-4 isolated read-only snapshot)
             if canLoadSession(),
                !pendingLocalSessions.contains(targetSessionId),
                !connectionManager.isSessionMaterialized(targetSessionId) {
@@ -814,14 +823,14 @@ extension ServerViewModel {
                     workingDirectory: loadCwd
                 )
 
+                let preSendSnapshot = targetVM.beginPreSendHistoryReplay(pendingUserMessageId: userMsgId)
                 do {
-                    targetVM.beginHistoryReplay(preserveExistingMessages: true)
                     _ = try await activeService.loadSession(payload)
                     await Task.yield()
-                    targetVM.finishHistoryReplay(clearRemainingStreaming: false)
+                    targetVM.finishPreSendHistoryReplay(snapshot: preSendSnapshot)
                     connectionManager.markSessionMaterialized(sessionToLoad)
                 } catch {
-                    targetVM.finishHistoryReplay(clearRemainingStreaming: false)
+                    targetVM.abortPreSendHistoryReplay(snapshot: preSendSnapshot)
                     appendClosure("Failed to load session before prompt: \(error)")
                     failPendingTurn("Failed to load session: \(error.localizedDescription)", forSessionId: targetSessionId)
                     return
@@ -893,7 +902,16 @@ extension ServerViewModel {
                     return false
                 }()
                 if isDisconnectError {
-                    appendClosure("Prompt connection interrupted; awaiting sync recovery")
+                    if activeService.lastCloseReason?.code == 1009 {
+                        clearClientTurnId?(targetSessionId, clientTurnId)
+                        let sizeLimitMessage = AppLocalization.localized(
+                            "Message exceeded the server size limit. Please remove some images and try again."
+                        )
+                        appendClosure("Prompt rejected by server (WebSocket 1009 message too big)")
+                        failPendingTurn(sizeLimitMessage, forSessionId: targetSessionId)
+                    } else {
+                        appendClosure("Prompt connection interrupted; awaiting sync recovery")
+                    }
                 } else {
                     clearClientTurnId?(targetSessionId, clientTurnId)
                     appendClosure("Failed to send prompt: \(error)")
