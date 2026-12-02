@@ -6,6 +6,7 @@ import type {
   AdapterCapabilities,
   AdapterDispatchRequest,
   AdapterHostContext,
+  AdapterOutboundEvent,
   AgentAdapter,
   SavedSessionSnapshot,
 } from './types.js';
@@ -352,7 +353,7 @@ export class BaseAcpAdapter implements AgentAdapter {
   private readonly watchedSessionCwds = new Map<string, string>();
   private readonly loadSuppressWorkers = new Map<
     number,
-    { sessionId: string | null; isWake: boolean }
+    { sessionId: string | null; isWake: boolean; bufferedReplayEvents?: AdapterOutboundEvent[] }
   >();
 
   private stopped = false;
@@ -422,6 +423,18 @@ export class BaseAcpAdapter implements AgentAdapter {
 
   protected onUpstreamMessageHook(_msg: Record<string, unknown>, _worker: WorkerEntry): void {
     // Base ACP adapter has no provider-specific hooks
+  }
+
+  protected shouldBufferExplicitLoadReplay(_sessionId: string): boolean {
+    return false;
+  }
+
+  protected async enrichExplicitLoadReplay(
+    _sessionId: string,
+    _canonicalCwd: string,
+    events: AdapterOutboundEvent[]
+  ): Promise<AdapterOutboundEvent[]> {
+    return events;
   }
 
   private getFallbackCwdCanonical(): string {
@@ -1030,7 +1043,7 @@ export class BaseAcpAdapter implements AgentAdapter {
       );
       const isConfigNoise = Boolean(loadState && isLoadReplayConfigNoise(msg));
 
-      this.host.onAdapterMessage({
+      const outboundEvent: AdapterOutboundEvent = {
         kind: 'notification',
         sessionId: sid,
         canonicalCwd: worker.canonicalCwd,
@@ -1038,7 +1051,18 @@ export class BaseAcpAdapter implements AgentAdapter {
         suppressConfigUpdate: isWakeSuppression || isConfigNoise,
         suppressNotification: isWakeSuppression || isConfigNoise,
         message: msg,
-      });
+      };
+      if (
+        loadState &&
+        !loadState.isWake &&
+        loadState.bufferedReplayEvents &&
+        !isConfigNoise &&
+        (!loadState.sessionId || !sid || sid === loadState.sessionId)
+      ) {
+        loadState.bufferedReplayEvents.push(outboundEvent);
+        return;
+      }
+      this.host.onAdapterMessage(outboundEvent);
       return;
     }
 
@@ -1103,6 +1127,20 @@ export class BaseAcpAdapter implements AgentAdapter {
       if (!outboundMsg.error && sid && !IGNORED_PROBE_SESSION_IDS.has(sid)) {
         worker.loadedSessions.add(sid);
         await this.waitForLoadSettle(worker, sid);
+        const loadState = this.loadSuppressWorkers.get(worker.workerId);
+        if (loadState?.bufferedReplayEvents) {
+          const rawBuffered = loadState.bufferedReplayEvents;
+          loadState.bufferedReplayEvents = undefined;
+          let toEmit = rawBuffered;
+          try {
+            toEmit = await this.enrichExplicitLoadReplay(sid, worker.canonicalCwd, rawBuffered);
+          } catch {
+            toEmit = rawBuffered;
+          }
+          for (const ev of toEmit) {
+            this.host.onAdapterMessage(ev);
+          }
+        }
         const saved = this.host.getSessionSnapshot(sid);
         if (saved) {
           restoredSnapshot = await this.applySavedConfigRestore(worker, sid, saved);
@@ -1226,9 +1264,11 @@ export class BaseAcpAdapter implements AgentAdapter {
       }
 
       if (isExplicitLoad) {
+        const shouldBuffer = Boolean(req.sessionId && this.shouldBufferExplicitLoadReplay(req.sessionId));
         this.loadSuppressWorkers.set(worker.workerId, {
           sessionId: req.sessionId ?? null,
           isWake: false,
+          ...(shouldBuffer ? { bufferedReplayEvents: [] } : {}),
         });
       }
 

@@ -263,6 +263,7 @@ extension ServerViewModel {
             connectionManager.clearSessionMaterialized(sid)
             localPinnedTimestampsBySessionId.removeValue(forKey: sid)
             sessionsAwaitingServerTimestamp.remove(sid)
+            sessionsAwaitingStaleBaselineSync.remove(sid)
             manuallyCancelledSessionIds.remove(sid)
             lastKnownServerUpdatedAt.removeValue(forKey: sid)
             if sessionCache == sid {
@@ -394,6 +395,7 @@ extension ServerViewModel {
         if let ownerEntry = sessionViewModels.first(where: { $0.value.ownsPermissionRequest(requestId) }) {
             ownerEntry.value.sendPermissionResponse(requestId: requestId, optionId: optionId)
             sessionsAwaitingServerTimestamp.insert(ownerEntry.key)
+            sessionsAwaitingStaleBaselineSync.insert(ownerEntry.key)
             unreadTracker.recordPendingServerTimeAbsorption(ownerEntry.key, forServerId: id, storage: storage)
             objectWillChange.send()
             return
@@ -503,6 +505,9 @@ extension ServerViewModel {
             if sessionsAwaitingServerTimestamp.remove(placeholderId) != nil {
                 sessionsAwaitingServerTimestamp.insert(resolvedId)
             }
+            if sessionsAwaitingStaleBaselineSync.remove(placeholderId) != nil {
+                sessionsAwaitingStaleBaselineSync.insert(resolvedId)
+            }
             if let pin = localPinnedTimestampsBySessionId.removeValue(forKey: placeholderId) {
                 localPinnedTimestampsBySessionId[resolvedId] = pin
             }
@@ -512,6 +517,7 @@ extension ServerViewModel {
             removePlaceholderSession(placeholderId, replacedBy: resolvedId)
         }
         sessionsAwaitingServerTimestamp.insert(resolvedId)
+        sessionsAwaitingStaleBaselineSync.insert(resolvedId)
         unreadTracker.recordPendingServerTimeAbsorption(resolvedId, forServerId: id, storage: storage)
 
         // Trigger session refetch if a new working directory was added during creation

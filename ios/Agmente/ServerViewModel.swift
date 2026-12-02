@@ -186,6 +186,10 @@ final class ServerViewModel: ObservableObject, Identifiable {
     var manuallyCancelledSessionIds: Set<String> = []
     var localPinnedTimestampsBySessionId: [String: Date] = [:]
     var sessionsAwaitingServerTimestamp: Set<String> = []
+    /// Tracks materialized sessions that recently completed a local turn on this device
+    /// so the next `session/list` timestamp advance is absorbed as baseline instead of
+    /// falsely clearing materialized state and triggering a redundant `session/load`.
+    var sessionsAwaitingStaleBaselineSync: Set<String> = []
     var activeViewingSessionId: String? {
         didSet {
             guard activeViewingSessionId != oldValue else { return }

@@ -283,6 +283,16 @@ extension ACPSessionViewModel {
         let keepIds = clearRemainingStreaming ? [] : activeACPPermissionRequestIds(forSessionId: currentSessionId)
         buffer = Self.sanitizeProcessArtifacts(in: buffer, keepPermissionRequestIds: keepIds)
 
+        var excludedLocalImageIds = Set(failedDeliveriesByMessageId.keys)
+        for msg in unconditionalTrailingMessages {
+            excludedLocalImageIds.insert(msg.id)
+        }
+        Self.mergePreservedLocalUserImages(
+            from: chatMessages,
+            into: &buffer,
+            excludedIds: excludedLocalImageIds
+        )
+
         if !failedDeliveriesByMessageId.isEmpty {
             let confirmedMessages = buffer
             var bufferIds = Set(buffer.map(\.id))
@@ -380,6 +390,127 @@ extension ACPSessionViewModel {
         return min(max(0, anchor.precedingConfirmedCount), confirmedMessages.count)
     }
 
+    /// Preserves local user image thumbnails & pure-image user turns across `session/load`
+    /// when connected to an upstream that omits user image blocks during history replay.
+    /// Idempotent when replay already carries image blocks (e.g. B2 bridge enrichment).
+    private static func mergePreservedLocalUserImages(
+        from priorMessages: [ChatMessage],
+        into buffer: inout [ChatMessage],
+        excludedIds: Set<UUID>
+    ) {
+        guard !priorMessages.isEmpty else { return }
+
+        let priorMediaUsers = priorMessages.enumerated().filter { _, msg in
+            msg.role == .user
+                && !excludedIds.contains(msg.id)
+                && (!msg.images.isEmpty || msg.hasImagePlaceholder)
+        }
+        guard !priorMediaUsers.isEmpty else { return }
+
+        // 1. Preserve local thumbnails / placeholder flag on text+image user turns whose replay omitted images
+        var nextTextMatchStart = 0
+        for (_, priorMsg) in priorMediaUsers {
+            let trimmed = priorMsg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            for idx in nextTextMatchStart..<buffer.count {
+                guard buffer[idx].role == .user,
+                      buffer[idx].content.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else {
+                    continue
+                }
+                if buffer[idx].images.isEmpty && !priorMsg.images.isEmpty {
+                    buffer[idx].images = priorMsg.images
+                }
+                if priorMsg.hasImagePlaceholder || !priorMsg.images.isEmpty {
+                    buffer[idx].hasImagePlaceholder = true
+                }
+                nextTextMatchStart = idx + 1
+                break
+            }
+        }
+
+        // 2. If server replay already contains any pure-image user message (e.g. upgraded B2 bridge),
+        //    trust server replay ordering and only upgrade placeholder-only entries with local thumbnails.
+        let pureImagePriorEntries = priorMediaUsers.filter { _, msg in
+            msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !pureImagePriorEntries.isEmpty else { return }
+
+        let replayPureImageIndices = buffer.indices.filter { idx in
+            let msg = buffer[idx]
+            return msg.role == .user
+                && msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (!msg.images.isEmpty || msg.hasImagePlaceholder)
+        }
+        if !replayPureImageIndices.isEmpty {
+            if replayPureImageIndices.count == pureImagePriorEntries.count {
+                for (bufIdx, (_, priorMsg)) in zip(replayPureImageIndices, pureImagePriorEntries) {
+                    if buffer[bufIdx].images.isEmpty && !priorMsg.images.isEmpty {
+                        buffer[bufIdx].images = priorMsg.images
+                    }
+                }
+            }
+            return
+        }
+
+        // 3. Fallback for un-upgraded bridges that drop pure-image user turns completely:
+        //    re-anchor each local pure-image turn using its adjacent confirmed assistant/user message.
+        struct PureImageReinsertion {
+            let slot: Int
+            let originalIndex: Int
+            let message: ChatMessage
+        }
+
+        var reinsertions: [PureImageReinsertion] = []
+        for (priorIdx, priorMsg) in pureImagePriorEntries {
+            var resolvedSlot: Int?
+
+            // Prefer anchoring directly before the immediately following assistant reply
+            if let nextAssistant = priorMessages[(priorIdx + 1)...].first(where: {
+                $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) {
+                let targetText = nextAssistant.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                let prefix = String(targetText.prefix(64))
+                if let matchIdx = buffer.firstIndex(where: { msg in
+                    guard msg.role == .assistant else { return false }
+                    let candidate = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return candidate == targetText || (prefix.count >= 16 && candidate.hasPrefix(prefix))
+                }) {
+                    resolvedSlot = matchIdx
+                }
+            }
+
+            // Otherwise anchor immediately after the preceding confirmed message
+            if resolvedSlot == nil,
+               let prevMsg = priorMessages[..<priorIdx].last(where: {
+                   !excludedIds.contains($0.id) && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+               }) {
+                let prevText = prevMsg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let matchIdx = buffer.lastIndex(where: {
+                    $0.role == prevMsg.role && $0.content.trimmingCharacters(in: .whitespacesAndNewlines) == prevText
+                }) {
+                    resolvedSlot = matchIdx + 1
+                }
+            }
+
+            let slot = resolvedSlot ?? min(priorIdx, buffer.count)
+            reinsertions.append(
+                PureImageReinsertion(slot: slot, originalIndex: priorIdx, message: priorMsg)
+            )
+        }
+
+        reinsertions.sort { lhs, rhs in
+            if lhs.slot != rhs.slot { return lhs.slot < rhs.slot }
+            return lhs.originalIndex < rhs.originalIndex
+        }
+
+        var offset = 0
+        for item in reinsertions {
+            let index = min(max(0, item.slot + offset), buffer.count)
+            buffer.insert(item.message, at: index)
+            offset += 1
+        }
+    }
+
     /// Drops an aborted replay buffer without modifying published `chatMessages`.
     func discardHistoryReplay() {
         activeReplayMode = false
@@ -421,8 +552,11 @@ extension ACPSessionViewModel {
 
         let didMutate = withWorkingMessages { messages -> Bool in
             if streamingMessageId != nil {
-                if let streamingIndex = messages.firstIndex(where: { $0.id == streamingMessageId }),
+                if !activeReplayMode,
+                   let streamingIndex = messages.firstIndex(where: { $0.id == streamingMessageId }),
                    streamingIndex > 0,
+                   messages[streamingIndex].content.isEmpty,
+                   messages[streamingIndex].segments.isEmpty,
                    messages[streamingIndex - 1].role == .user,
                    messages[streamingIndex - 1].content.contains(text) {
                     return false
@@ -450,8 +584,11 @@ extension ACPSessionViewModel {
 
         let didMutate = withWorkingMessages { messages -> Bool in
             if streamingMessageId != nil {
-                if let streamingIndex = messages.firstIndex(where: { $0.id == streamingMessageId }),
+                if !activeReplayMode,
+                   let streamingIndex = messages.firstIndex(where: { $0.id == streamingMessageId }),
                    streamingIndex > 0,
+                   messages[streamingIndex].content.isEmpty,
+                   messages[streamingIndex].segments.isEmpty,
                    messages[streamingIndex - 1].role == .user,
                    (!messages[streamingIndex - 1].images.isEmpty || messages[streamingIndex - 1].hasImagePlaceholder) {
                     return false

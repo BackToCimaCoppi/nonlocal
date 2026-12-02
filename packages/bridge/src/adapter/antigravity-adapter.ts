@@ -1,7 +1,8 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -10,11 +11,13 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join, resolve as resolvePath, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+import { extname, join, resolve as resolvePath, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { AdapterRpcError, BaseAcpAdapter, type BaseAcpAdapterOptions } from './base-acp-adapter.js';
 import type {
+  AdapterOutboundEvent,
   DeleteUpstreamOptions,
   DeleteUpstreamResult,
   UpstreamSessionInfo,
@@ -421,6 +424,7 @@ export class AntigravityAdapter extends BaseAcpAdapter {
   private readonly usageTimeoutMs: number;
   private readonly activeUsageChildren = new Set<ChildProcess>();
   private usageInFlight: Promise<UsageFetchOutcome> | null = null;
+  private readonly replayMediaEnricher = new ReplayUserMediaEnricher();
 
   constructor(opts: BaseAcpAdapterOptions) {
     const ag = opts.adapterConfig.antigravity;
@@ -458,6 +462,38 @@ export class AntigravityAdapter extends BaseAcpAdapter {
         this.host.onUsageTierObserved({ ...(name ? { name } : {}), ...(id ? { id } : {}) });
       }
     }
+  }
+
+  protected override shouldBufferExplicitLoadReplay(sessionId: string): boolean {
+    if (!this.isSafeSessionId(sessionId) || this.dataDirs.length === 0) {
+      return false;
+    }
+    return this.replayMediaEnricher.readTurnsWithMedia(this.dataDirs, sessionId) !== null;
+  }
+
+  protected override async enrichExplicitLoadReplay(
+    sessionId: string,
+    canonicalCwd: string,
+    events: AdapterOutboundEvent[]
+  ): Promise<AdapterOutboundEvent[]> {
+    if (!this.isSafeSessionId(sessionId) || this.dataDirs.length === 0) {
+      return events;
+    }
+    const found = this.replayMediaEnricher.readTurnsWithMedia(this.dataDirs, sessionId);
+    if (!found) {
+      return events;
+    }
+    const resolvedMedia = await this.replayMediaEnricher.resolveMediaBlocks(
+      found.turns,
+      found.sessionBrainRealDir
+    );
+    return enrichReplayEventsWithUserImages(
+      events,
+      found.turns,
+      resolvedMedia,
+      sessionId,
+      canonicalCwd
+    );
   }
 
   // Block 2: Usage CLI runner (single-flight, -pid cleanup, zero stdout/stderr leak)
@@ -923,5 +959,769 @@ export class AntigravityAdapter extends BaseAcpAdapter {
         }
       }
     }
+  }
+}
+
+// MARK: - Antigravity Session Load User-Media Replay Enrichment (B2)
+
+export interface TranscriptUserMediaItem {
+  readonly mimeType: string;
+  readonly uri: string;
+}
+
+export interface TranscriptUserTurn {
+  readonly userText: string;
+  readonly media: readonly TranscriptUserMediaItem[];
+  readonly assistantMessageCount: number;
+  readonly assistantThoughtCount: number;
+  readonly toolCallCount: number;
+  readonly assistantMessagePrefixes: readonly string[];
+}
+
+export interface ResolvedReplayImageBlock {
+  readonly mimeType: string;
+  readonly data?: string;
+}
+
+export type ThumbnailGeneratorFn = (
+  filePath: string,
+  mimeType: string
+) => Promise<ResolvedReplayImageBlock>;
+
+const IMAGE_EXT_MIME: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+};
+
+const MAX_REPLAY_THUMBNAIL_COUNT = 40;
+const MAX_REPLAY_THUMBNAIL_TOTAL_BASE64_BYTES = 2 * 1024 * 1024;
+const MAX_RAW_FALLBACK_BYTES = 64 * 1024;
+const THUMBNAIL_MAX_PIXEL_SIZE = 240;
+const THUMBNAIL_JPEG_QUALITY = 70;
+const THUMBNAIL_CONCURRENCY = 4;
+const THUMBNAIL_CACHE_MAX_ENTRIES = 128;
+const SIPS_TIMEOUT_MS = 3_000;
+
+function inferImageMimeType(rawMime: unknown, uri: string): string | null {
+  if (typeof rawMime === 'string') {
+    const trimmed = rawMime.trim().toLowerCase();
+    if (trimmed.startsWith('image/')) {
+      return trimmed;
+    }
+  }
+  const ext = extname(uri).toLowerCase();
+  return IMAGE_EXT_MIME[ext] ?? null;
+}
+
+function extractUserRequestText(rawContent: unknown): { text: string; isSystemInjected: boolean } {
+  if (typeof rawContent !== 'string') {
+    return { text: '', isSystemInjected: false };
+  }
+  const trimmed = rawContent.trim();
+  if (!trimmed) {
+    return { text: '', isSystemInjected: false };
+  }
+  if (trimmed.startsWith('<CONTEXT_SUMMARY>') || trimmed.startsWith('<SYSTEM_MESSAGE>')) {
+    return { text: '', isSystemInjected: true };
+  }
+  const openTag = '<USER_REQUEST>';
+  const closeTag = '</USER_REQUEST>';
+  const openIdx = rawContent.indexOf(openTag);
+  if (openIdx !== -1) {
+    const start = openIdx + openTag.length;
+    const closeIdx = rawContent.indexOf(closeTag, start);
+    const extracted = closeIdx !== -1 ? rawContent.slice(start, closeIdx) : rawContent.slice(start);
+    return { text: extracted.trim(), isSystemInjected: false };
+  }
+  return { text: trimmed, isSystemInjected: false };
+}
+
+export function parseTranscriptUserTurns(jsonlText: string): TranscriptUserTurn[] {
+  const turns: Array<{
+    userText: string;
+    media: TranscriptUserMediaItem[];
+    assistantMessageCount: number;
+    assistantThoughtCount: number;
+    toolCallCount: number;
+    assistantMessagePrefixes: string[];
+  }> = [];
+
+  const lines = jsonlText.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('{')) continue;
+
+    let obj: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(line);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      obj = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const type = typeof obj.type === 'string' ? obj.type : '';
+    if (type === 'USER_INPUT') {
+      const source = typeof obj.source === 'string' ? obj.source : undefined;
+      if (source !== undefined && source !== 'USER_EXPLICIT') {
+        continue;
+      }
+      const { text, isSystemInjected } = extractUserRequestText(obj.content);
+      if (isSystemInjected) {
+        continue;
+      }
+      const mediaItems: TranscriptUserMediaItem[] = [];
+      if (Array.isArray(obj.media)) {
+        for (const item of obj.media) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const uri = typeof rec.uri === 'string' ? rec.uri.trim() : '';
+          if (!uri) continue;
+          const mimeType = inferImageMimeType(rec.mime_type ?? rec.mimeType, uri);
+          if (!mimeType) continue;
+          mediaItems.push({ mimeType, uri });
+        }
+      }
+      if (!text && mediaItems.length === 0) {
+        continue;
+      }
+      turns.push({
+        userText: text,
+        media: mediaItems,
+        assistantMessageCount: 0,
+        assistantThoughtCount: 0,
+        toolCallCount: 0,
+        assistantMessagePrefixes: [],
+      });
+      continue;
+    }
+
+    if (type === 'PLANNER_RESPONSE' && turns.length > 0) {
+      const currentTurn = turns[turns.length - 1]!;
+      const contentStr =
+        typeof obj.content === 'string'
+          ? obj.content.trim()
+          : typeof obj.response === 'string'
+            ? obj.response.trim()
+            : '';
+      if (contentStr.length > 0) {
+        currentTurn.assistantMessageCount += 1;
+        currentTurn.assistantMessagePrefixes.push(contentStr.slice(0, 64));
+      }
+      if (typeof obj.thinking === 'string' && obj.thinking.trim().length > 0) {
+        currentTurn.assistantThoughtCount += 1;
+      }
+      if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+        currentTurn.toolCallCount += obj.tool_calls.length;
+      }
+    }
+  }
+
+  return turns;
+}
+
+function getUpdateRecord(event: AdapterOutboundEvent): Record<string, unknown> | null {
+  if (event.kind !== 'notification' || event.message.method !== 'session/update') {
+    return null;
+  }
+  const params = event.message.params;
+  if (!params || typeof params !== 'object') return null;
+  const update = (params as Record<string, unknown>).update;
+  if (!update || typeof update !== 'object') return null;
+  return update as Record<string, unknown>;
+}
+
+function getUpdateType(event: AdapterOutboundEvent): string {
+  const update = getUpdateRecord(event);
+  if (!update) return '';
+  const raw = update.sessionUpdate ?? update.type;
+  return typeof raw === 'string' ? raw : '';
+}
+
+function extractAgentMessageText(event: AdapterOutboundEvent): string {
+  const update = getUpdateRecord(event);
+  if (!update) return '';
+  const c = update.content;
+  if (typeof c === 'string') return c;
+  if (c && typeof c === 'object' && !Array.isArray(c)) {
+    const obj = c as Record<string, unknown>;
+    if (typeof obj.text === 'string') return obj.text;
+    if (obj.content && typeof obj.content === 'object') {
+      const nested = obj.content as Record<string, unknown>;
+      if (typeof nested.text === 'string') return nested.text;
+    }
+  }
+  return '';
+}
+
+function extractUserChunkInfo(event: AdapterOutboundEvent): { text: string; hasImage: boolean } | null {
+  const update = getUpdateRecord(event);
+  if (!update) return null;
+  const uType = update.sessionUpdate ?? update.type;
+  if (uType !== 'user_message_chunk') return null;
+
+  const content = update.content;
+  if (typeof content === 'string') {
+    return { text: content, hasImage: false };
+  }
+  if (Array.isArray(content)) {
+    let text = '';
+    let hasImage = false;
+    for (const block of content) {
+      if (typeof block === 'string') {
+        text += block;
+      } else if (block && typeof block === 'object') {
+        const bObj = block as Record<string, unknown>;
+        if (bObj.type === 'image') {
+          hasImage = true;
+        } else if (typeof bObj.text === 'string') {
+          text += bObj.text;
+        } else if (bObj.content && typeof bObj.content === 'object') {
+          const nested = bObj.content as Record<string, unknown>;
+          if (nested.type === 'image') hasImage = true;
+          if (typeof nested.text === 'string') text += nested.text;
+        }
+      }
+    }
+    return { text, hasImage };
+  }
+  if (content && typeof content === 'object') {
+    const obj = content as Record<string, unknown>;
+    let hasImage = obj.type === 'image';
+    let text = typeof obj.text === 'string' ? obj.text : '';
+    if (obj.content && typeof obj.content === 'object') {
+      const nested = obj.content as Record<string, unknown>;
+      if (nested.type === 'image') hasImage = true;
+      if (!text && typeof nested.text === 'string') text = nested.text;
+    }
+    return { text, hasImage };
+  }
+  return { text: '', hasImage: false };
+}
+
+function isAssistantActivityUpdate(updateType: string): boolean {
+  return (
+    updateType === 'agent_message_chunk' ||
+    updateType === 'agent_thought_chunk' ||
+    updateType === 'tool_call' ||
+    updateType === 'tool_call_update' ||
+    updateType === 'plan'
+  );
+}
+
+function userTextsMatch(spanText: string, turnText: string): boolean {
+  const a = spanText.trim();
+  const b = turnText.trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const minPrefix = Math.min(80, a.length, b.length);
+  if (minPrefix >= 16 && a.slice(0, minPrefix) === b.slice(0, minPrefix)) {
+    return true;
+  }
+  if (a.length > b.length && a.startsWith(b)) return true;
+  if (b.length > a.length && b.startsWith(a)) return true;
+  return false;
+}
+
+function makeUserImageReplayEvent(
+  sessionId: string,
+  canonicalCwd: string,
+  block: ResolvedReplayImageBlock
+): AdapterOutboundEvent {
+  const content: Record<string, unknown> = {
+    type: 'image',
+    mimeType: block.mimeType,
+    ...(block.data ? { data: block.data } : {}),
+  };
+  return {
+    kind: 'notification',
+    sessionId,
+    canonicalCwd,
+    replayInFlight: true,
+    suppressConfigUpdate: false,
+    suppressNotification: false,
+    message: {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          content,
+        },
+      },
+    },
+  };
+}
+
+function advancePastTurnAssistantEvents(
+  events: readonly AdapterOutboundEvent[],
+  startCursor: number,
+  limit: number,
+  turn: TranscriptUserTurn,
+  nextTurn?: TranscriptUserTurn
+): number {
+  let cursor = startCursor;
+  if (turn.assistantMessageCount > 0) {
+    let seenMessageRuns = 0;
+    let inMessageRun = false;
+    let accumulatedRunText = '';
+    const nextFirstPrefix = nextTurn?.assistantMessagePrefixes[0] ?? '';
+
+    while (cursor < limit) {
+      const uType = getUpdateType(events[cursor]!);
+      if (uType === 'agent_message_chunk') {
+        const chunkText = extractAgentMessageText(events[cursor]!).trim();
+        if (!inMessageRun) {
+          inMessageRun = true;
+          seenMessageRuns += 1;
+          accumulatedRunText = chunkText;
+          cursor += 1;
+          continue;
+        }
+        // Consecutive agent_message_chunk: split immediately if current run already satisfied
+        // this turn's final expected reply prefix or if next chunk starts the following turn.
+        if (seenMessageRuns >= turn.assistantMessageCount) {
+          const expectedPrefix = turn.assistantMessagePrefixes[seenMessageRuns - 1] ?? '';
+          const fulfilledCurrent =
+            expectedPrefix.length > 0 && accumulatedRunText.startsWith(expectedPrefix);
+          const matchesNext =
+            nextFirstPrefix.length > 0 && chunkText.startsWith(nextFirstPrefix);
+          if (fulfilledCurrent || matchesNext) {
+            return cursor;
+          }
+        }
+        accumulatedRunText = accumulatedRunText ? `${accumulatedRunText}${chunkText}` : chunkText;
+        cursor += 1;
+        continue;
+      }
+      if (inMessageRun) {
+        inMessageRun = false;
+        accumulatedRunText = '';
+        if (seenMessageRuns >= turn.assistantMessageCount) {
+          while (cursor < limit && getUpdateType(events[cursor]!) === 'usage_update') {
+            cursor += 1;
+          }
+          return cursor;
+        }
+      }
+      cursor += 1;
+    }
+    return cursor;
+  }
+
+  let remainingThoughts = turn.assistantThoughtCount;
+  let remainingTools = turn.toolCallCount;
+  while (cursor < limit && (remainingThoughts > 0 || remainingTools > 0)) {
+    const uType = getUpdateType(events[cursor]!);
+    if (uType === 'agent_thought_chunk' && remainingThoughts > 0) {
+      remainingThoughts -= 1;
+    } else if (uType === 'tool_call' && remainingTools > 0) {
+      remainingTools -= 1;
+    }
+    cursor += 1;
+  }
+  return cursor;
+}
+
+export function enrichReplayEventsWithUserImages(
+  events: readonly AdapterOutboundEvent[],
+  turns: readonly TranscriptUserTurn[],
+  resolvedMediaByTurnIndex: ReadonlyMap<number, readonly ResolvedReplayImageBlock[]>,
+  sessionId: string,
+  canonicalCwd: string
+): AdapterOutboundEvent[] {
+  if (turns.length === 0 || resolvedMediaByTurnIndex.size === 0) {
+    return [...events];
+  }
+
+  interface UserChunkSpan {
+    startIdx: number;
+    endIdx: number;
+    text: string;
+    hasImage: boolean;
+  }
+  const userSpans: UserChunkSpan[] = [];
+  for (let i = 0; i < events.length; i++) {
+    const info = extractUserChunkInfo(events[i]!);
+    if (!info) continue;
+    const prev = userSpans[userSpans.length - 1];
+    if (prev && prev.endIdx === i - 1) {
+      prev.endIdx = i;
+      prev.text += info.text;
+      prev.hasImage = prev.hasImage || info.hasImage;
+    } else {
+      userSpans.push({
+        startIdx: i,
+        endIdx: i,
+        text: info.text,
+        hasImage: info.hasImage,
+      });
+    }
+  }
+
+  const anchorSpanByTurn = new Map<number, UserChunkSpan>();
+  let nextSpanSearch = 0;
+  for (let ti = 0; ti < turns.length; ti++) {
+    const turn = turns[ti]!;
+    if (!turn.userText) continue;
+    for (let si = nextSpanSearch; si < userSpans.length; si++) {
+      const span = userSpans[si]!;
+      if (userTextsMatch(span.text, turn.userText)) {
+        anchorSpanByTurn.set(ti, span);
+        nextSpanSearch = si + 1;
+        break;
+      }
+    }
+  }
+
+  const insertionsBefore = new Map<number, AdapterOutboundEvent[]>();
+  const addInsertions = (eventIdx: number, blocks: readonly ResolvedReplayImageBlock[]) => {
+    if (blocks.length === 0) return;
+    let bucket = insertionsBefore.get(eventIdx);
+    if (!bucket) {
+      bucket = [];
+      insertionsBefore.set(eventIdx, bucket);
+    }
+    for (const block of blocks) {
+      bucket.push(makeUserImageReplayEvent(sessionId, canonicalCwd, block));
+    }
+  };
+
+  for (const [ti, span] of anchorSpanByTurn.entries()) {
+    if (span.hasImage) continue;
+    const blocks = resolvedMediaByTurnIndex.get(ti);
+    if (blocks && blocks.length > 0) {
+      addInsertions(span.endIdx + 1, blocks);
+    }
+  }
+
+  const anchoredTurnIndices = Array.from(anchorSpanByTurn.keys()).sort((a, b) => a - b);
+  const segments: Array<{ prevTurnIdx: number; nextTurnIdx: number; segStart: number; segEnd: number }> = [];
+
+  let prevTi = -1;
+  let prevEventPos = 0;
+  for (const anchoredTi of anchoredTurnIndices) {
+    const span = anchorSpanByTurn.get(anchoredTi)!;
+    segments.push({
+      prevTurnIdx: prevTi,
+      nextTurnIdx: anchoredTi,
+      segStart: prevEventPos,
+      segEnd: span.startIdx,
+    });
+    prevTi = anchoredTi;
+    prevEventPos = span.endIdx + 1;
+  }
+  segments.push({
+    prevTurnIdx: prevTi,
+    nextTurnIdx: turns.length,
+    segStart: prevEventPos,
+    segEnd: events.length,
+  });
+
+  for (const seg of segments) {
+    const segmentAlreadyHasImageSpan = userSpans.some(
+      (s) => s.hasImage && s.startIdx >= seg.segStart && s.endIdx < seg.segEnd
+    );
+    if (segmentAlreadyHasImageSpan) continue;
+
+    const pureTurnIndices: number[] = [];
+    for (let ti = seg.prevTurnIdx + 1; ti < seg.nextTurnIdx; ti++) {
+      if (!turns[ti]!.userText && resolvedMediaByTurnIndex.has(ti)) {
+        pureTurnIndices.push(ti);
+      }
+    }
+    if (pureTurnIndices.length === 0) continue;
+
+    let cursor = seg.segStart;
+
+    if (seg.prevTurnIdx >= 0) {
+      cursor = advancePastTurnAssistantEvents(
+        events,
+        cursor,
+        seg.segEnd,
+        turns[seg.prevTurnIdx]!,
+        turns[pureTurnIndices[0]!]
+      );
+    } else {
+      let firstAssistant = cursor;
+      while (firstAssistant < seg.segEnd && !isAssistantActivityUpdate(getUpdateType(events[firstAssistant]!))) {
+        firstAssistant += 1;
+      }
+      cursor = firstAssistant < seg.segEnd ? firstAssistant : seg.segStart;
+    }
+
+    for (let idx = 0; idx < pureTurnIndices.length; idx++) {
+      const ti = pureTurnIndices[idx]!;
+      const blocks = resolvedMediaByTurnIndex.get(ti);
+      if (blocks && blocks.length > 0) {
+        addInsertions(cursor, blocks);
+      }
+      if (idx + 1 < pureTurnIndices.length) {
+        cursor = advancePastTurnAssistantEvents(
+          events,
+          cursor,
+          seg.segEnd,
+          turns[ti]!,
+          turns[pureTurnIndices[idx + 1]!]
+        );
+      }
+    }
+  }
+
+  const result: AdapterOutboundEvent[] = [];
+  for (let i = 0; i < events.length; i++) {
+    const before = insertionsBefore.get(i);
+    if (before) {
+      result.push(...before);
+    }
+    result.push(events[i]!);
+  }
+  const atEnd = insertionsBefore.get(events.length);
+  if (atEnd) {
+    result.push(...atEnd);
+  }
+  return result;
+}
+
+function runSipsThumbnail(filePath: string): Promise<Buffer | null> {
+  if (process.platform !== 'darwin' || !existsSync('/usr/bin/sips')) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let tempDir: string | null = null;
+    try {
+      tempDir = mkdtempSync(join(tmpdir(), 'nonlocal-thumb-'));
+      const outPath = join(tempDir, 'thumb.jpg');
+      execFile(
+        '/usr/bin/sips',
+        [
+          '-Z',
+          String(THUMBNAIL_MAX_PIXEL_SIZE),
+          '-s',
+          'format',
+          'jpeg',
+          '-s',
+          'formatOptions',
+          String(THUMBNAIL_JPEG_QUALITY),
+          filePath,
+          '--out',
+          outPath,
+        ],
+        { timeout: SIPS_TIMEOUT_MS, maxBuffer: 256 * 1024 },
+        (err) => {
+          try {
+            if (err || !existsSync(outPath)) {
+              resolve(null);
+              return;
+            }
+            const buf = readFileSync(outPath);
+            resolve(buf.length > 0 ? buf : null);
+          } catch {
+            resolve(null);
+          } finally {
+            if (tempDir) {
+              try {
+                rmSync(tempDir, { recursive: true, force: true });
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      );
+    } catch {
+      if (tempDir) {
+        try {
+          rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+      resolve(null);
+    }
+  });
+}
+
+export async function defaultGenerateThumbnail(
+  filePath: string,
+  mimeType: string
+): Promise<ResolvedReplayImageBlock> {
+  const thumbBuf = await runSipsThumbnail(filePath);
+  if (thumbBuf && thumbBuf.length > 0) {
+    return {
+      mimeType: 'image/jpeg',
+      data: thumbBuf.toString('base64'),
+    };
+  }
+  try {
+    const st = statSync(filePath);
+    if (st.isFile() && st.size > 0 && st.size <= MAX_RAW_FALLBACK_BYTES) {
+      const raw = readFileSync(filePath);
+      if (raw.length > 0) {
+        return {
+          mimeType,
+          data: raw.toString('base64'),
+        };
+      }
+    }
+  } catch {
+    // fallback to placeholder
+  }
+  return { mimeType };
+}
+
+export class ReplayUserMediaEnricher {
+  private readonly thumbnailCache = new Map<string, ResolvedReplayImageBlock>();
+  private readonly thumbnailGenerator: ThumbnailGeneratorFn;
+
+  constructor(thumbnailGenerator: ThumbnailGeneratorFn = defaultGenerateThumbnail) {
+    this.thumbnailGenerator = thumbnailGenerator;
+  }
+
+  locateTranscriptForSession(
+    dataDirs: readonly string[],
+    sessionId: string
+  ): { transcriptPath: string; sessionBrainRealDir: string } | null {
+    for (const dir of dataDirs) {
+      const brainDir = join(dir, 'brain', sessionId);
+      const transcriptPath = join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!existsSync(transcriptPath)) continue;
+      const sessionBrainRealDir = safeRealpath(brainDir);
+      if (!sessionBrainRealDir) continue;
+      return { transcriptPath, sessionBrainRealDir };
+    }
+    return null;
+  }
+
+  readTurnsWithMedia(
+    dataDirs: readonly string[],
+    sessionId: string
+  ): { turns: TranscriptUserTurn[]; sessionBrainRealDir: string } | null {
+    const located = this.locateTranscriptForSession(dataDirs, sessionId);
+    if (!located) return null;
+    try {
+      const raw = readFileSync(located.transcriptPath, 'utf8');
+      const turns = parseTranscriptUserTurns(raw);
+      if (!turns.some((t) => t.media.length > 0)) {
+        return null;
+      }
+      return { turns, sessionBrainRealDir: located.sessionBrainRealDir };
+    } catch {
+      return null;
+    }
+  }
+
+  async resolveMediaBlocks(
+    turns: readonly TranscriptUserTurn[],
+    sessionBrainRealDir: string
+  ): Promise<Map<number, ResolvedReplayImageBlock[]>> {
+    interface WorkItem {
+      turnIndex: number;
+      mediaIndex: number;
+      item: TranscriptUserMediaItem;
+    }
+    const workItems: WorkItem[] = [];
+    for (let ti = turns.length - 1; ti >= 0; ti--) {
+      const media = turns[ti]!.media;
+      for (let mi = media.length - 1; mi >= 0; mi--) {
+        workItems.push({ turnIndex: ti, mediaIndex: mi, item: media[mi]! });
+      }
+    }
+
+    const resultByTurn = new Map<number, Array<ResolvedReplayImageBlock | undefined>>();
+    for (let ti = 0; ti < turns.length; ti++) {
+      if (turns[ti]!.media.length > 0) {
+        resultByTurn.set(ti, new Array<ResolvedReplayImageBlock | undefined>(turns[ti]!.media.length));
+      }
+    }
+
+    let thumbnailsWithData = 0;
+    let totalBase64Bytes = 0;
+    let nextWork = 0;
+
+    const runWorker = async () => {
+      while (nextWork < workItems.length) {
+        const idx = nextWork++;
+        const work = workItems[idx]!;
+        const fallback: ResolvedReplayImageBlock = { mimeType: work.item.mimeType };
+
+        if (
+          thumbnailsWithData >= MAX_REPLAY_THUMBNAIL_COUNT ||
+          totalBase64Bytes >= MAX_REPLAY_THUMBNAIL_TOTAL_BASE64_BYTES
+        ) {
+          resultByTurn.get(work.turnIndex)![work.mediaIndex] = fallback;
+          continue;
+        }
+
+        const realFile = safeRealpath(work.item.uri);
+        if (!realFile || !isContainedIn(sessionBrainRealDir, realFile)) {
+          resultByTurn.get(work.turnIndex)![work.mediaIndex] = fallback;
+          continue;
+        }
+
+        let fileStat;
+        try {
+          const lst = lstatSync(realFile);
+          if (!lst.isFile()) {
+            resultByTurn.get(work.turnIndex)![work.mediaIndex] = fallback;
+            continue;
+          }
+          fileStat = statSync(realFile);
+        } catch {
+          resultByTurn.get(work.turnIndex)![work.mediaIndex] = fallback;
+          continue;
+        }
+
+        const cacheKey = `${realFile}:${fileStat.mtimeMs}:${fileStat.size}`;
+        let resolved = this.thumbnailCache.get(cacheKey);
+        if (!resolved) {
+          resolved = await this.thumbnailGenerator(realFile, work.item.mimeType);
+          if (this.thumbnailCache.size >= THUMBNAIL_CACHE_MAX_ENTRIES) {
+            const oldestKey = this.thumbnailCache.keys().next().value;
+            if (oldestKey !== undefined) {
+              this.thumbnailCache.delete(oldestKey);
+            }
+          }
+          this.thumbnailCache.set(cacheKey, resolved);
+        }
+
+        if (resolved.data) {
+          if (
+            thumbnailsWithData < MAX_REPLAY_THUMBNAIL_COUNT &&
+            totalBase64Bytes + resolved.data.length <= MAX_REPLAY_THUMBNAIL_TOTAL_BASE64_BYTES
+          ) {
+            thumbnailsWithData += 1;
+            totalBase64Bytes += resolved.data.length;
+            resultByTurn.get(work.turnIndex)![work.mediaIndex] = resolved;
+          } else {
+            resultByTurn.get(work.turnIndex)![work.mediaIndex] = fallback;
+          }
+        } else {
+          resultByTurn.get(work.turnIndex)![work.mediaIndex] = fallback;
+        }
+      }
+    };
+
+    const workers = Array.from(
+      { length: Math.min(THUMBNAIL_CONCURRENCY, workItems.length) },
+      () => runWorker()
+    );
+    await Promise.all(workers);
+
+    const finalized = new Map<number, ResolvedReplayImageBlock[]>();
+    for (const [ti, arr] of resultByTurn.entries()) {
+      finalized.set(
+        ti,
+        arr.map((b, mi) => b ?? { mimeType: turns[ti]!.media[mi]!.mimeType })
+      );
+    }
+    return finalized;
   }
 }

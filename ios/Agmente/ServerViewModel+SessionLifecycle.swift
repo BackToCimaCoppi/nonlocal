@@ -152,6 +152,7 @@ extension ServerViewModel {
 
     func clearServerUpdatedAtTracking() {
         lastKnownServerUpdatedAt.removeAll()
+        sessionsAwaitingStaleBaselineSync.removeAll()
     }
 
     /// Force-reloads an idle materialized session from the server (used for background updates or manual refresh).
@@ -461,6 +462,7 @@ extension ServerViewModel {
         unreadTracker.removeSession(sessionId)
         localPinnedTimestampsBySessionId.removeValue(forKey: sessionId)
         sessionsAwaitingServerTimestamp.remove(sessionId)
+        sessionsAwaitingStaleBaselineSync.remove(sessionId)
         manuallyCancelledSessionIds.remove(sessionId)
         lastKnownServerUpdatedAt.removeValue(forKey: sessionId)
         storage?.deleteSession(sessionId: sessionId, forServerId: id)
@@ -628,14 +630,28 @@ extension ServerViewModel {
         for summary in summaries {
             guard let updatedAt = summary.updatedAt else { continue }
             let sid = summary.id
-            guard connectionManager.isSessionMaterialized(sid) else { continue }
+            guard connectionManager.isSessionMaterialized(sid) else {
+                sessionsAwaitingStaleBaselineSync.remove(sid)
+                continue
+            }
+            if sessionViewModels[sid]?.isStreaming == true {
+                if updatedAt > (lastKnownServerUpdatedAt[sid] ?? .distantPast) {
+                    lastKnownServerUpdatedAt[sid] = updatedAt
+                }
+                continue
+            }
+            if sessionsAwaitingStaleBaselineSync.remove(sid) != nil {
+                if updatedAt > (lastKnownServerUpdatedAt[sid] ?? .distantPast) {
+                    lastKnownServerUpdatedAt[sid] = updatedAt
+                }
+                continue
+            }
             guard let baseline = lastKnownServerUpdatedAt[sid] else {
                 lastKnownServerUpdatedAt[sid] = updatedAt
                 continue
             }
             if updatedAt.timeIntervalSince(baseline) > 2.0 {
                 lastKnownServerUpdatedAt[sid] = updatedAt
-                guard sessionViewModels[sid]?.isStreaming != true else { continue }
                 connectionManager.clearSessionMaterialized(sid)
                 if selectedSessionId == sid {
                     reloadSession(sid)
@@ -699,6 +715,7 @@ extension ServerViewModel {
         if !pendingLocalSessions.contains(initialSessionId) {
             manuallyCancelledSessionIds.remove(initialSessionId)
             sessionsAwaitingServerTimestamp.insert(initialSessionId)
+            sessionsAwaitingStaleBaselineSync.insert(initialSessionId)
             unreadTracker.recordPendingServerTimeAbsorption(initialSessionId, forServerId: id, storage: storage)
             bumpSessionTimestamp(sessionId: initialSessionId)
         }
@@ -839,6 +856,7 @@ extension ServerViewModel {
 
             manuallyCancelledSessionIds.remove(targetSessionId)
             sessionsAwaitingServerTimestamp.insert(targetSessionId)
+            sessionsAwaitingStaleBaselineSync.insert(targetSessionId)
             unreadTracker.recordPendingServerTimeAbsorption(targetSessionId, forServerId: id, storage: storage)
             bumpSessionTimestamp(sessionId: targetSessionId)
             updateSessionTitleIfNeeded(with: prompt, forSessionId: targetSessionId)
@@ -927,6 +945,7 @@ extension ServerViewModel {
         existingSessionViewModel(for: targetSessionId)?.clearPendingPromptDelivery()
         manuallyCancelledSessionIds.insert(targetSessionId)
         sessionsAwaitingServerTimestamp.insert(targetSessionId)
+        sessionsAwaitingStaleBaselineSync.insert(targetSessionId)
         localPinnedTimestampsBySessionId.removeValue(forKey: targetSessionId)
         unreadTracker.recordPendingServerTimeAbsorption(targetSessionId, forServerId: id, storage: storage)
         objectWillChange.send()
@@ -949,6 +968,7 @@ extension ServerViewModel {
         let wasManuallyCancelled = (manuallyCancelledSessionIds.remove(targetSessionId) != nil)
         if reasonCancelled || wasManuallyCancelled {
             sessionsAwaitingServerTimestamp.insert(targetSessionId)
+            sessionsAwaitingStaleBaselineSync.insert(targetSessionId)
             localPinnedTimestampsBySessionId.removeValue(forKey: targetSessionId)
             unreadTracker.recordPendingServerTimeAbsorption(targetSessionId, forServerId: id, storage: storage)
             objectWillChange.send()
@@ -970,6 +990,7 @@ extension ServerViewModel {
 
         bumpSessionTimestamp(sessionId: targetSessionId)
         sessionsAwaitingServerTimestamp.insert(targetSessionId)
+        sessionsAwaitingStaleBaselineSync.insert(targetSessionId)
         unreadTracker.markUnread(
             targetSessionId,
             forServerId: id,

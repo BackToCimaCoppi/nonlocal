@@ -2013,4 +2013,106 @@ final class ACPSessionViewModelTests: XCTestCase {
             XCTAssertFalse(entries[0].isImagePlaceholder)
         }
     }
+
+    func testHistoryReplayPreservesConsecutivePureImageTurnsWithoutDroppingSecondTurn() throws {
+        let vm = ACPSessionViewModel(dependencies: makeDependencies())
+        let serverId = UUID()
+        let sessionId = "sess-replay-consecutive-img"
+        vm.setSessionContext(serverId: serverId, sessionId: sessionId)
+
+        let tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+        let imgChunk: ACP.Value = .object([
+            "sessionId": .string(sessionId),
+            "update": .object([
+                "sessionUpdate": .string("user_message_chunk"),
+                "content": .object([
+                    "type": .string("image"),
+                    "mimeType": .string("image/png"),
+                    "data": .string(tinyPngBase64),
+                ]),
+            ]),
+        ])
+        let reply1: ACP.Value = .object([
+            "sessionId": .string(sessionId),
+            "update": .object([
+                "sessionUpdate": .string("agent_message_chunk"),
+                "content": .object(["type": .string("text"), "text": .string("Assistant reply 1")]),
+            ]),
+        ])
+        let reply2: ACP.Value = .object([
+            "sessionId": .string(sessionId),
+            "update": .object([
+                "sessionUpdate": .string("agent_message_chunk"),
+                "content": .object(["type": .string("text"), "text": .string("Assistant reply 2")]),
+            ]),
+        ])
+
+        vm.beginHistoryReplay(preserveExistingMessages: false)
+        vm.handleChatUpdate(imgChunk, activeSessionId: sessionId, serverId: serverId)
+        vm.handleChatUpdate(reply1, activeSessionId: sessionId, serverId: serverId)
+        vm.handleChatUpdate(imgChunk, activeSessionId: sessionId, serverId: serverId)
+        vm.handleChatUpdate(reply2, activeSessionId: sessionId, serverId: serverId)
+        vm.finishHistoryReplay(clearRemainingStreaming: true)
+
+        XCTAssertEqual(vm.chatMessages.count, 4, "Both consecutive pure-image user turns and both replies must survive replay")
+        XCTAssertEqual(vm.chatMessages.map(\.role), [.user, .assistant, .user, .assistant])
+        XCTAssertEqual(vm.chatMessages[0].images.count, 1)
+        XCTAssertEqual(vm.chatMessages[1].content, "Assistant reply 1")
+        XCTAssertEqual(vm.chatMessages[2].images.count, 1)
+        XCTAssertEqual(vm.chatMessages[3].content, "Assistant reply 2")
+    }
+
+    func testHistoryReplayPreservesLocalUserImagesWhenLegacyBridgeOmitsMedia() throws {
+        let vm = ACPSessionViewModel(dependencies: makeDependencies())
+        let serverId = UUID()
+        let sessionId = "sess-replay-legacy-preserve"
+        vm.setSessionContext(serverId: serverId, sessionId: sessionId)
+
+        let thumb1 = try XCTUnwrap(
+            ChatImageData.fromBase64(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+                mimeType: "image/png"
+            )
+        )
+        let thumb2 = try XCTUnwrap(
+            ChatImageData.fromBase64(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+                mimeType: "image/png"
+            )
+        )
+
+        // Prior local transcript has Turn 1 (text+image) and Turn 2 (pure image)
+        _ = vm.addUserMessage(content: "Check this crab", images: [thumb1])
+        vm.addAssistantMessage("Looks delicious")
+        _ = vm.addUserMessage(content: "", images: [thumb2])
+        vm.addAssistantMessage("That is a second photo")
+
+        // Simulate legacy agy acp replay that drops ALL images and omits Turn 2's user_message_chunk
+        vm.beginHistoryReplay(preserveExistingMessages: false)
+        vm.handleChatUpdate(.object([
+            "sessionId": .string(sessionId),
+            "update": .object([
+                "sessionUpdate": .string("user_message_chunk"),
+                "content": .object(["type": .string("text"), "text": .string("Check this crab")]),
+            ]),
+        ]), activeSessionId: sessionId, serverId: serverId)
+        vm.handleChatUpdate(.object([
+            "sessionId": .string(sessionId),
+            "update": .object([
+                "sessionUpdate": .string("agent_message_chunk"),
+                "content": .object(["type": .string("text"), "text": .string("Looks delicious")]),
+            ]),
+        ]), activeSessionId: sessionId, serverId: serverId)
+        // Separate assistant message for Turn 2 (or merged reply fallback)
+        vm.finishHistoryReplay(clearRemainingStreaming: true)
+
+        XCTAssertEqual(vm.chatMessages.count, 3, "Text+image keeps thumbnail and pure-image turn is preserved")
+        XCTAssertEqual(vm.chatMessages[0].role, .user)
+        XCTAssertEqual(vm.chatMessages[0].content, "Check this crab")
+        XCTAssertEqual(vm.chatMessages[0].images.count, 1)
+        XCTAssertEqual(vm.chatMessages[1].role, .assistant)
+        XCTAssertEqual(vm.chatMessages[2].role, .user)
+        XCTAssertEqual(vm.chatMessages[2].content, "")
+        XCTAssertEqual(vm.chatMessages[2].images.count, 1)
+    }
 }

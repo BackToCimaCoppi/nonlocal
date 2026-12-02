@@ -1308,4 +1308,60 @@ final class ServerViewModelTests: XCTestCase {
         _ = nextIndex
         await service2.disconnect()
     }
+
+    func testDetectStaleMaterializedSessionAbsorbsOwnLocalTurnWithoutClearingMaterialized() {
+        let manager = ACPClientManager()
+        let serverVM = ServerViewModel(
+            id: UUID(),
+            name: "Local Stale Guard",
+            scheme: "ws",
+            host: "127.0.0.1:18223",
+            token: "tok",
+            workingDirectory: "/tmp",
+            connectionManager: manager,
+            getService: { nil },
+            append: { _ in },
+            logWire: { _, _ in }
+        )
+        serverVM.updateAgentInfo(AgentProfile(
+            id: nil,
+            name: "test-agent",
+            title: "Test",
+            version: "1.0",
+            description: nil,
+            modes: [],
+            capabilities: AgentCapabilityState(loadSession: true, listSessions: true)
+        ))
+        let sid = "sess-own-turn-stale"
+        let t0 = Date(timeIntervalSince1970: 1_764_000_000)
+
+        manager.markSessionMaterialized(sid)
+        serverVM.lastKnownServerUpdatedAt[sid] = t0
+
+        // Local turn completed on this device -> marks baseline absorption
+        serverVM.handleTurnPausedOrEnded(
+            sessionId: sid,
+            reasonCancelled: false,
+            isError: false,
+            requiresUserAction: false
+        )
+        XCTAssertTrue(serverVM.sessionsAwaitingStaleBaselineSync.contains(sid))
+
+        // Session list returns t0 + 15s (our own turn's timestamp): must absorb baseline and keep materialized
+        let t1 = t0.addingTimeInterval(15)
+        serverVM.handleSessionListResult([
+            SessionSummary(id: sid, title: "Image Chat", cwd: "/tmp", updatedAt: t1)
+        ])
+        XCTAssertTrue(manager.isSessionMaterialized(sid), "Own local turn timestamp advance must NOT clear materialized state")
+        XCTAssertEqual(serverVM.lastKnownServerUpdatedAt[sid], t1)
+        XCTAssertFalse(serverVM.sessionsAwaitingStaleBaselineSync.contains(sid))
+
+        // Subsequent external update from another client at t1 + 15s (no local turn) MUST clear materialized
+        let t2 = t1.addingTimeInterval(15)
+        serverVM.handleSessionListResult([
+            SessionSummary(id: sid, title: "Image Chat", cwd: "/tmp", updatedAt: t2)
+        ])
+        XCTAssertFalse(manager.isSessionMaterialized(sid), "Genuine external update (>2s without local turn) must clear materialized state")
+        XCTAssertEqual(serverVM.lastKnownServerUpdatedAt[sid], t2)
+    }
 }
