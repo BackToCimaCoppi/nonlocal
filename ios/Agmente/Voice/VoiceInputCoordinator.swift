@@ -204,8 +204,27 @@ public final class VoiceInputCoordinator: ObservableObject {
     // MARK: - Press & Gesture Entry Points
 
     public func handlePressBegan(for target: VoiceSessionTarget) {
+        startRecordingInternal(for: target, allowOverwritingRetained: false)
+    }
+
+    /// Defensively starts a fresh recording in the same session, immediately deleting any
+    /// retained failed/interrupted audio file and clearing the old slot before starting capture.
+    public func startNewRecordingDefensivelyOverwritingRetained(for target: VoiceSessionTarget) {
+        startRecordingInternal(for: target, allowOverwritingRetained: true)
+    }
+
+    private func startRecordingInternal(for target: VoiceSessionTarget, allowOverwritingRetained: Bool) {
         guard !target.sessionId.isEmpty else { return }
-        guard state(for: target) == .idle else { return }
+        if !allowOverwritingRetained {
+            guard state(for: target) == .idle else { return }
+        } else {
+            switch state(for: target) {
+            case .idle, .error, .interrupted:
+                break
+            case .arming, .hold, .holdCancel, .locked, .transcribing, .missingKey, .invalidConfig:
+                return
+            }
+        }
         guard activeRecordingTarget == nil else { return }
 
         // 1. Validate endpoint syntax & public-HTTPS rule BEFORE key or permissions

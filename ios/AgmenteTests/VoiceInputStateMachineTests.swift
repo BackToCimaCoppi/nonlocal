@@ -344,19 +344,71 @@ final class VoiceInputStateMachineTests: XCTestCase {
         rootContainer.view.addSubview(barHost.view)
         barHost.didMove(toParent: rootContainer)
 
-        let capsuleHost = UIHostingController(rootView: VoiceCancelFloatingCapsuleView())
-        capsuleHost.view.backgroundColor = .clear
-        capsuleHost.view.isUserInteractionEnabled = false
-        rootContainer.addChild(capsuleHost)
-        capsuleHost.view.frame = CGRect(x: 80, y: 580, width: 215, height: 40)
-        rootContainer.view.addSubview(capsuleHost.view)
-        capsuleHost.didMove(toParent: rootContainer)
+        struct HittableBackdropRepresentable: UIViewRepresentable {
+            let onCreate: (UIView) -> Void
+            func makeUIView(context: Context) -> UIView {
+                let view = UIView()
+                view.backgroundColor = .clear
+                view.isUserInteractionEnabled = true
+                onCreate(view)
+                return view
+            }
+            func updateUIView(_ uiView: UIView, context: Context) {}
+        }
+
+        struct BlockingOverlayRepresentable: UIViewRepresentable {
+            let onCreate: (UIView) -> Void
+            func makeUIView(context: Context) -> UIView {
+                let view = UIView()
+                view.backgroundColor = .red
+                view.isUserInteractionEnabled = true
+                onCreate(view)
+                return view
+            }
+            func updateUIView(_ uiView: UIView, context: Context) {}
+        }
+
+        var capturedBackdrop: UIView?
+        let passThroughHost = UIHostingController(
+            rootView: ZStack {
+                HittableBackdropRepresentable { capturedBackdrop = $0 }
+            }
+            .frame(width: 375, height: 160)
+            .overlay(alignment: .center) {
+                VoiceCancelFloatingCapsuleView()
+            }
+        )
+        // Intentionally keep passThroughHost.view.isUserInteractionEnabled == true so pass-through
+        // is proved solely by VoiceCancelFloatingCapsuleView's own .allowsHitTesting(false).
+        XCTAssertTrue(passThroughHost.view.isUserInteractionEnabled)
+        rootContainer.addChild(passThroughHost)
+        passThroughHost.view.frame = CGRect(x: 0, y: 460, width: 375, height: 160)
+        rootContainer.view.addSubview(passThroughHost.view)
+        passThroughHost.didMove(toParent: rootContainer)
+
+        var controlBackdrop: UIView?
+        var blockingOverlayView: UIView?
+        let blockingControlHost = UIHostingController(
+            rootView: ZStack {
+                HittableBackdropRepresentable { controlBackdrop = $0 }
+            }
+            .frame(width: 375, height: 160)
+            .overlay(alignment: .center) {
+                BlockingOverlayRepresentable { blockingOverlayView = $0 }
+                    .frame(width: 215, height: 40)
+            }
+        )
+        rootContainer.addChild(blockingControlHost)
+        blockingControlHost.view.frame = CGRect(x: 0, y: 260, width: 375, height: 160)
+        rootContainer.view.addSubview(blockingControlHost.view)
+        blockingControlHost.didMove(toParent: rootContainer)
 
         window.rootViewController = rootContainer
         window.makeKeyAndVisible()
         rootContainer.view.layoutIfNeeded()
         barHost.view.layoutIfNeeded()
-        capsuleHost.view.layoutIfNeeded()
+        passThroughHost.view.layoutIfNeeded()
+        blockingControlHost.view.layoutIfNeeded()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
 
         XCTAssertEqual(createdTrackViews.count, 1)
@@ -402,10 +454,22 @@ final class VoiceInputStateMachineTests: XCTestCase {
         XCTAssertEqual(createdTrackViews.count, 1)
         XCTAssertEqual(ObjectIdentifier(trackView), initialIdentity)
 
-        // Verify real hitTest(_:with:) at cancel capsule center passes through to underlying view
-        let capsuleCenter = CGPoint(x: capsuleHost.view.frame.midX, y: capsuleHost.view.frame.midY)
-        let hitView = rootContainer.view.hitTest(capsuleCenter, with: nil)
-        XCTAssertTrue(hitView === underlyingHittableView, "Cancel capsule must pass through hitTest to underlying transcript view")
+        // Verify real hitTest(_:with:) at cancel capsule center passes through to underlying hittable view
+        // without disabling isUserInteractionEnabled on the hosting container, paired with a blocking overlay control.
+        let backdropView = try XCTUnwrap(capturedBackdrop)
+        let capsuleCenter = CGPoint(x: passThroughHost.view.bounds.midX, y: passThroughHost.view.bounds.midY)
+        let hitView = passThroughHost.view.hitTest(capsuleCenter, with: nil)
+        XCTAssertTrue(
+            hitView === backdropView,
+            "Cancel capsule must pass through hitTest to underlying hittable view (got: \(String(describing: hitView)))"
+        )
+
+        let controlCenter = CGPoint(x: blockingControlHost.view.bounds.midX, y: blockingControlHost.view.bounds.midY)
+        let controlHit = blockingControlHost.view.hitTest(controlCenter, with: nil)
+        XCTAssertTrue(
+            controlHit === blockingOverlayView && controlHit !== controlBackdrop,
+            "Paired negative control: an overlay without allowsHitTesting(false) must intercept hitTest"
+        )
 
         // Clean up active press
         trackView.touchesEnded([touchA], with: nil)

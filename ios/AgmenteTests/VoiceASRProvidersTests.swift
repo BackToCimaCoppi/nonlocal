@@ -392,16 +392,21 @@ final class VoiceASRProvidersTests: XCTestCase {
             XCTAssertEqual(createdRecognizer?.lastContextualStrings, ["Nonlocal"])
         }
 
-        // Unknown language code OR nil/unavailable recognizer falls back to fallbackLocale (Locale.current)
+        // Unknown language code, nil recognizer, OR unavailable recognizer (isAvailable == false) falls back to fallbackLocale (Locale.current)
         let fallbackLocale = Locale(identifier: "fr-CA")
+        var lastFallbackRecognizer: MockSpeechRecognizerInstance?
         let fallbackClient = MockSpeechClient { locale in
             if locale.identifier == "zh-CN" {
                 return nil
+            }
+            if locale.identifier == "ko-KR" {
+                return MockSpeechRecognizerInstance(locale: locale, isAvailable: false, supportsOnDevice: true)
             }
             let instance = MockSpeechRecognizerInstance(locale: locale, isAvailable: true, supportsOnDevice: false)
             instance.behavior = { _, _, _, completion in
                 completion(.success("fallback-ok"))
             }
+            lastFallbackRecognizer = instance
             return instance
         }
         fallbackClient.fallbackLocale = fallbackLocale
@@ -413,6 +418,8 @@ final class VoiceASRProvidersTests: XCTestCase {
         )
         XCTAssertEqual(resUnknown, "fallback-ok")
         XCTAssertEqual(fallbackClient.requestedLocales.last, fallbackLocale)
+        XCTAssertEqual(lastFallbackRecognizer?.lastRequiresOnDevice, false, "supportsOnDeviceRecognition == false must pass requiresOnDeviceRecognition == false")
+        XCTAssertEqual(lastFallbackRecognizer?.lastContextualStrings, [], "Empty vocabulary must not inject contextualStrings")
 
         let resNilMapped = try await fallbackProvider.transcribe(
             audioURL: tempAudioURL,
@@ -420,7 +427,21 @@ final class VoiceASRProvidersTests: XCTestCase {
         )
         XCTAssertEqual(resNilMapped, "fallback-ok")
         XCTAssertEqual(fallbackClient.requestedLocales.suffix(2), [Locale(identifier: "zh-CN"), fallbackLocale])
+        XCTAssertEqual(lastFallbackRecognizer?.lastRequiresOnDevice, false)
+        XCTAssertEqual(lastFallbackRecognizer?.lastContextualStrings, [])
         XCTAssertFalse(fallbackProvider.supportsOnDeviceRecognition(for: "zh-Hans"))
+
+        // Non-nil recognizer with isAvailable == false must ALSO fall back to fallbackLocale
+        lastFallbackRecognizer = nil
+        let resUnavailable = try await fallbackProvider.transcribe(
+            audioURL: tempAudioURL,
+            config: VoiceASRRequestConfig(engine: .apple, vocabulary: [], languageCode: "ko")
+        )
+        XCTAssertEqual(resUnavailable, "fallback-ok")
+        XCTAssertEqual(fallbackClient.requestedLocales.suffix(2), [Locale(identifier: "ko-KR"), fallbackLocale])
+        XCTAssertEqual(lastFallbackRecognizer?.lastRequiresOnDevice, false)
+        XCTAssertEqual(lastFallbackRecognizer?.lastContextualStrings, [])
+        XCTAssertFalse(fallbackProvider.supportsOnDeviceRecognition(for: "ko"))
 
         // Recognition error propagates without swallowing
         let errorClient = MockSpeechClient { locale in
@@ -516,16 +537,47 @@ final class VoiceASRProvidersTests: XCTestCase {
 
     // MARK: - Connection Test Silent M4A Fixture, Positive/Negative Predicates & Redaction
 
+    @MainActor
     func testConnectionTestSilentFixtureValidationAndRedaction() async throws {
+        final class CountingPermissionAuthorizer: VoicePermissionAuthorizing {
+            var micRequestCount = 0
+            var speechRequestCount = 0
+            func microphoneStatus() -> VoicePermissionStatus { .undetermined }
+            func speechRecognitionStatus() -> VoicePermissionStatus { .undetermined }
+            func requestMicrophonePermission() async -> Bool {
+                micRequestCount += 1
+                return false
+            }
+            func requestSpeechRecognitionPermission() async -> Bool {
+                speechRequestCount += 1
+                return false
+            }
+        }
+
         // Verify embedded fixture contains valid ISO BMFF ftyp header
         let ftypBytes = Data("ftyp".utf8)
         XCTAssertFalse(VoiceSilentAudioFixture.m4aData.isEmpty)
         XCTAssertNotNil(VoiceSilentAudioFixture.m4aData.range(of: ftypBytes))
 
+        let suite = "com.nonlocal.tests.conntest.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let countingPerms = CountingPermissionAuthorizer()
         let router = VoiceASRProviderRouter(session: mockSession)
+        let coord = VoiceInputCoordinator(
+            defaults: defaults,
+            keychainStore: InMemoryVoiceKeychainStore(),
+            tempDirectoryURL: tempAudioURL.deletingLastPathComponent(),
+            shouldSweepOrphansOnInit: false,
+            providerFactory: { router },
+            permissionAuthorizer: countingPerms,
+            shouldObserveSystemNotifications: false
+        )
         let tempKey = "sk-probe-7777"
 
-        // 1. Positive valid 200 responses across 3 network engines
+        // 1. Positive valid 200 responses across 3 network engines (routed via VoiceInputCoordinator.testConnection)
         // OpenAI
         MockVoiceURLProtocol.handler = { req, body in
             let bodyData = try XCTUnwrap(body)
@@ -533,9 +585,13 @@ final class VoiceASRProvidersTests: XCTestCase {
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             return (resp, Data("{\"text\":\"\"}".utf8))
         }
-        let openAIOk = await router.testConnection(
-            config: VoiceASRRequestConfig(engine: .openai, apiKey: tempKey),
-            storedKeys: []
+        let openAIOk = await coord.testConnection(
+            engine: .openai,
+            baseURL: VoiceASREngine.openai.defaultBaseURL,
+            model: VoiceASREngine.openai.defaultModel,
+            resourceId: "",
+            apiKey: tempKey,
+            enableDDC: true
         )
         XCTAssertTrue(openAIOk.succeeded)
         XCTAssertGreaterThanOrEqual(openAIOk.latencyMs ?? -1, 0)
@@ -545,9 +601,13 @@ final class VoiceASRProvidersTests: XCTestCase {
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             return (resp, Data("{\"choices\":[{\"message\":{\"content\":\"\"}}]}".utf8))
         }
-        let dashOk = await router.testConnection(
-            config: VoiceASRRequestConfig(engine: .dashscope, apiKey: tempKey),
-            storedKeys: []
+        let dashOk = await coord.testConnection(
+            engine: .dashscope,
+            baseURL: VoiceASREngine.dashscope.defaultBaseURL,
+            model: VoiceASREngine.dashscope.defaultModel,
+            resourceId: "",
+            apiKey: tempKey,
+            enableDDC: true
         )
         XCTAssertTrue(dashOk.succeeded)
         XCTAssertGreaterThanOrEqual(dashOk.latencyMs ?? -1, 0)
@@ -562,9 +622,13 @@ final class VoiceASRProvidersTests: XCTestCase {
             )!
             return (resp, Data("{\"result\":{\"text\":\"\"}}".utf8))
         }
-        let doubaoOk = await router.testConnection(
-            config: VoiceASRRequestConfig(engine: .doubao, apiKey: tempKey),
-            storedKeys: []
+        let doubaoOk = await coord.testConnection(
+            engine: .doubao,
+            baseURL: VoiceASREngine.doubao.defaultBaseURL,
+            model: "",
+            resourceId: VoiceASREngine.doubao.defaultResourceId,
+            apiKey: tempKey,
+            enableDDC: true
         )
         XCTAssertTrue(doubaoOk.succeeded)
         XCTAssertGreaterThanOrEqual(doubaoOk.latencyMs ?? -1, 0)
@@ -574,15 +638,23 @@ final class VoiceASRProvidersTests: XCTestCase {
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             return (resp, Data("<html><body>Bad Gateway</body></html>".utf8))
         }
-        let openAIBad200 = await router.testConnection(
-            config: VoiceASRRequestConfig(engine: .openai, apiKey: tempKey),
-            storedKeys: []
+        let openAIBad200 = await coord.testConnection(
+            engine: .openai,
+            baseURL: VoiceASREngine.openai.defaultBaseURL,
+            model: VoiceASREngine.openai.defaultModel,
+            resourceId: "",
+            apiKey: tempKey,
+            enableDDC: true
         )
         XCTAssertFalse(openAIBad200.succeeded)
 
-        let dashBad200 = await router.testConnection(
-            config: VoiceASRRequestConfig(engine: .dashscope, apiKey: tempKey),
-            storedKeys: []
+        let dashBad200 = await coord.testConnection(
+            engine: .dashscope,
+            baseURL: VoiceASREngine.dashscope.defaultBaseURL,
+            model: VoiceASREngine.dashscope.defaultModel,
+            resourceId: "",
+            apiKey: tempKey,
+            enableDDC: true
         )
         XCTAssertFalse(dashBad200.succeeded)
 
@@ -596,25 +668,37 @@ final class VoiceASRProvidersTests: XCTestCase {
                 let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: header)!
                 return (resp, Data("{\"result\":{\"text\":\"\"}}".utf8))
             }
-            let badDoubao = await router.testConnection(
-                config: VoiceASRRequestConfig(engine: .doubao, apiKey: tempKey),
-                storedKeys: []
+            let badDoubao = await coord.testConnection(
+                engine: .doubao,
+                baseURL: VoiceASREngine.doubao.defaultBaseURL,
+                model: "",
+                resourceId: VoiceASREngine.doubao.defaultResourceId,
+                apiKey: tempKey,
+                enableDDC: true
             )
             XCTAssertFalse(badDoubao.succeeded)
         }
 
         // 3. Local blocking for missing key & public http:// (zero network requests)
         MockVoiceURLProtocol.reset()
-        let missingKeyRes = await router.testConnection(
-            config: VoiceASRRequestConfig(engine: .dashscope, apiKey: ""),
-            storedKeys: []
+        let missingKeyRes = await coord.testConnection(
+            engine: .dashscope,
+            baseURL: VoiceASREngine.dashscope.defaultBaseURL,
+            model: VoiceASREngine.dashscope.defaultModel,
+            resourceId: "",
+            apiKey: "",
+            enableDDC: true
         )
         XCTAssertFalse(missingKeyRes.succeeded)
         XCTAssertTrue(MockVoiceURLProtocol.capturedRequests.isEmpty)
 
-        let insecureHTTPRes = await router.testConnection(
-            config: VoiceASRRequestConfig(engine: .openai, baseURL: "http://api.openai.com/v1", apiKey: tempKey),
-            storedKeys: []
+        let insecureHTTPRes = await coord.testConnection(
+            engine: .openai,
+            baseURL: "http://api.openai.com/v1",
+            model: VoiceASREngine.openai.defaultModel,
+            resourceId: "",
+            apiKey: tempKey,
+            enableDDC: true
         )
         XCTAssertFalse(insecureHTTPRes.succeeded)
         XCTAssertTrue(MockVoiceURLProtocol.capturedRequests.isEmpty)
@@ -624,12 +708,20 @@ final class VoiceASRProvidersTests: XCTestCase {
             let resp = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
             return (resp, Data("Unauthorized: invalid key \(tempKey)".utf8))
         }
-        let authFail = await router.testConnection(
-            config: VoiceASRRequestConfig(engine: .dashscope, apiKey: tempKey),
-            storedKeys: []
+        let authFail = await coord.testConnection(
+            engine: .dashscope,
+            baseURL: VoiceASREngine.dashscope.defaultBaseURL,
+            model: VoiceASREngine.dashscope.defaultModel,
+            resourceId: "",
+            apiKey: tempKey,
+            enableDDC: true
         )
         XCTAssertFalse(authFail.succeeded)
         XCTAssertTrue(authFail.message.contains("[REDACTED]"))
         XCTAssertFalse(authFail.message.contains(tempKey))
+
+        // 5. Connection testing MUST make zero microphone and zero speech recognition permission requests
+        XCTAssertEqual(countingPerms.micRequestCount, 0, "Connection test must never request microphone permission")
+        XCTAssertEqual(countingPerms.speechRequestCount, 0, "Connection test must never request speech permission")
     }
 }

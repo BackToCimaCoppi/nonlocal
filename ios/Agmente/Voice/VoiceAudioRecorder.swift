@@ -57,22 +57,46 @@ public protocol VoiceAudioSessionControlling: AnyObject {
     func deactivateAfterRecording()
 }
 
+public struct VoiceAVAudioSessionOperations: Sendable {
+    public let setCategory: @Sendable (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions) throws -> Void
+    public let setActive: @Sendable (Bool, AVAudioSession.SetActiveOptions) throws -> Void
+
+    public init(
+        setCategory: @escaping @Sendable (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions) throws -> Void,
+        setActive: @escaping @Sendable (Bool, AVAudioSession.SetActiveOptions) throws -> Void
+    ) {
+        self.setCategory = setCategory
+        self.setActive = setActive
+    }
+
+    public static let live = VoiceAVAudioSessionOperations(
+        setCategory: { category, mode, options in
+            try AVAudioSession.sharedInstance().setCategory(category, mode: mode, options: options)
+        },
+        setActive: { active, options in
+            try AVAudioSession.sharedInstance().setActive(active, options: options)
+        }
+    )
+}
+
 public final class SystemVoiceAudioSessionController: VoiceAudioSessionControlling {
-    public init() {}
+    private let operations: VoiceAVAudioSessionOperations
+
+    public init(operations: VoiceAVAudioSessionOperations = .live) {
+        self.operations = operations
+    }
 
     public func activateForRecording() throws {
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
+        try operations.setCategory(
             .playAndRecord,
-            mode: .default,
-            options: [.defaultToSpeaker, .allowBluetooth]
+            .default,
+            [.defaultToSpeaker, .allowBluetooth]
         )
-        try session.setActive(true)
+        try operations.setActive(true, [])
     }
 
     public func deactivateAfterRecording() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        try? operations.setActive(false, .notifyOthersOnDeactivation)
     }
 }
 

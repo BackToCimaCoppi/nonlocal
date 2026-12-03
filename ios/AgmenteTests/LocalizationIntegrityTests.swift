@@ -284,6 +284,11 @@ final class LocalizationIntegrityTests: XCTestCase {
             "Transcription timed out. Audio was preserved.",
             "Voice Permission Required",
             "Open Settings",
+            "Microphone access is disabled. Open Settings to allow Nonlocal to record voice input.",
+            "Speech recognition access is disabled. Open Settings to allow Nonlocal to transcribe on-device.",
+            "Apple Speech Ready",
+            "API keys are stored only in device-local iOS Keychain and are never logged or synced to iCloud.",
+            "Shared across all sessions and empty by default. Separate terms with commas or newlines to improve technical word recognition.",
             "%lld seconds remaining",
         ]
 

@@ -350,7 +350,37 @@ final class VoiceDraftAndPermissionsTests: XCTestCase {
             XCTAssertNil(coord.permissionDeniedAlertMessage, "First OS prompt denial must silently return to idle without stacking alert")
         }
 
-        // 3. Pre-existing .denied / .restricted -> 0 startRecording AND triggers Open Settings alert
+        // 2c. Apple engine: mic already granted, speech undetermined -> user denies speech prompt -> silent idle, 0 alert
+        do {
+            let recorder = StubRecorder(baseTempURL: testTempRoot)
+            let perms = MockPermissionAuthorizer()
+            perms.micStatus = .granted
+            perms.speechStatus = .undetermined
+            perms.speechGrantOutcome = false
+
+            let coord = VoiceInputCoordinator(
+                defaults: isolatedDefaults,
+                keychainStore: InMemoryVoiceKeychainStore(),
+                tempDirectoryURL: testTempRoot,
+                shouldSweepOrphansOnInit: false,
+                recorderFactory: { recorder },
+                permissionAuthorizer: perms,
+                shouldObserveSystemNotifications: false
+            )
+            coord.selectedEngine = .apple
+            coord.handlePressBegan(for: target)
+
+            for _ in 0..<40 where perms.speechRequestCount == 0 {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            try await Task.sleep(nanoseconds: 30_000_000)
+            XCTAssertEqual(perms.speechRequestCount, 1)
+            XCTAssertEqual(coord.state(for: target), .idle)
+            XCTAssertEqual(recorder.startCount, 0)
+            XCTAssertNil(coord.permissionDeniedAlertMessage, "First speech prompt denial must silently return to idle without alert")
+        }
+
+        // 3. Pre-existing .denied / .restricted (mic AND apple speech) -> 0 startRecording AND triggers Open Settings alert
         for deniedStatus in [VoicePermissionStatus.denied, .restricted] {
             let recorder = StubRecorder(baseTempURL: testTempRoot)
             let perms = MockPermissionAuthorizer()
@@ -368,6 +398,25 @@ final class VoiceDraftAndPermissionsTests: XCTestCase {
             XCTAssertEqual(recorder.startCount, 0)
             XCTAssertEqual(coord.state(for: target), .idle)
             XCTAssertNotNil(coord.permissionDeniedAlertMessage)
+
+            let speechRecorder = StubRecorder(baseTempURL: testTempRoot)
+            let speechPerms = MockPermissionAuthorizer()
+            speechPerms.micStatus = .granted
+            speechPerms.speechStatus = deniedStatus
+            let speechCoord = VoiceInputCoordinator(
+                defaults: isolatedDefaults,
+                keychainStore: InMemoryVoiceKeychainStore(),
+                tempDirectoryURL: testTempRoot,
+                shouldSweepOrphansOnInit: false,
+                recorderFactory: { speechRecorder },
+                permissionAuthorizer: speechPerms,
+                shouldObserveSystemNotifications: false
+            )
+            speechCoord.selectedEngine = .apple
+            speechCoord.handlePressBegan(for: target)
+            XCTAssertEqual(speechRecorder.startCount, 0)
+            XCTAssertEqual(speechCoord.state(for: target), .idle)
+            XCTAssertNotNil(speechCoord.permissionDeniedAlertMessage)
         }
     }
 }

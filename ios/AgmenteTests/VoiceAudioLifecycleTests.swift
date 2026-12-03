@@ -138,7 +138,21 @@ final class VoiceAudioLifecycleTests: XCTestCase {
     // MARK: - M4A Config, Private Path, FileProtection & AVAudioSession Lifecycle
 
     func testAudioRecorderM4AConfigPrivatePathProtectionAndSessionLifecycle() throws {
-        let session = MockAudioSessionController()
+        final class CapturedSessionCalls: @unchecked Sendable {
+            var categoryCalls: [(AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)] = []
+            var activeCalls: [(Bool, AVAudioSession.SetActiveOptions)] = []
+        }
+
+        let captured = CapturedSessionCalls()
+        let sessionOps = VoiceAVAudioSessionOperations(
+            setCategory: { category, mode, options in
+                captured.categoryCalls.append((category, mode, options))
+            },
+            setActive: { active, options in
+                captured.activeCalls.append((active, options))
+            }
+        )
+        let session = SystemVoiceAudioSessionController(operations: sessionOps)
         var capturedSettings: [String: Any]?
         var capturedProtectionCalls: [(URL, FileProtectionType)] = []
         var createdRecorder: MockLowLevelRecorder?
@@ -164,10 +178,18 @@ final class VoiceAudioLifecycleTests: XCTestCase {
             }
         )
 
-        XCTAssertTrue(session.events.isEmpty)
+        XCTAssertTrue(captured.categoryCalls.isEmpty)
+        XCTAssertTrue(captured.activeCalls.isEmpty)
 
         let url1 = try recorder.startRecording()
-        XCTAssertEqual(session.events, [.activate])
+        XCTAssertEqual(captured.categoryCalls.count, 1)
+        XCTAssertEqual(captured.categoryCalls[0].0, .playAndRecord)
+        XCTAssertEqual(captured.categoryCalls[0].1, .default)
+        XCTAssertEqual(captured.categoryCalls[0].2, [.defaultToSpeaker, .allowBluetooth])
+        XCTAssertEqual(captured.activeCalls.count, 1)
+        XCTAssertEqual(captured.activeCalls[0].0, true)
+        XCTAssertEqual(captured.activeCalls[0].1, [])
+
         XCTAssertTrue(url1.path.hasPrefix(testTempRoot.appendingPathComponent("nonlocal-voice-recordings").path))
         XCTAssertEqual(url1.pathExtension, "m4a")
         XCTAssertFalse(url1.path.contains("/Documents/"))
@@ -185,14 +207,93 @@ final class VoiceAudioLifecycleTests: XCTestCase {
         let stoppedURL = recorder.stopRecordingSynchronously()
         XCTAssertEqual(stoppedURL, url1)
         XCTAssertEqual(createdRecorder?.stopCallCount, 1)
-        XCTAssertEqual(session.events, [.activate, .deactivate])
+        XCTAssertEqual(captured.activeCalls.count, 2)
+        XCTAssertEqual(captured.activeCalls[1].0, false)
+        XCTAssertEqual(captured.activeCalls[1].1, .notifyOthersOnDeactivation)
         XCTAssertTrue(FileManager.default.fileExists(atPath: url1.path))
+        VoiceTempFileCleaner.deleteFileIfExists(url1)
 
-        let url2 = try recorder.startRecording()
-        XCTAssertTrue(FileManager.default.fileExists(atPath: url2.path))
-        recorder.cancelRecording()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: url2.path))
-        XCTAssertEqual(session.events, [.activate, .deactivate, .activate, .deactivate])
+        // Verify all 4 normal coordinator stop/cancel paths release AVAudioSession with .notifyOthersOnDeactivation
+        var now: TimeInterval = 10
+        let coordCaptured = CapturedSessionCalls()
+        let coordSessionOps = VoiceAVAudioSessionOperations(
+            setCategory: { category, mode, options in
+                coordCaptured.categoryCalls.append((category, mode, options))
+            },
+            setActive: { active, options in
+                coordCaptured.activeCalls.append((active, options))
+            }
+        )
+        let coordSession = SystemVoiceAudioSessionController(operations: coordSessionOps)
+        let provider = ScriptedASRProvider()
+        let coord = VoiceInputCoordinator(
+            defaults: isolatedDefaults,
+            keychainStore: InMemoryVoiceKeychainStore(),
+            tempDirectoryURL: testTempRoot,
+            shouldSweepOrphansOnInit: false,
+            recorderFactory: { [testTempRoot] in
+                VoiceAudioRecorder(
+                    baseTempURL: testTempRoot!,
+                    audioSession: coordSession,
+                    lowLevelFactory: { url, settings in
+                        MockLowLevelRecorder(url: url, settings: settings)
+                    }
+                )
+            },
+            providerFactory: { provider },
+            permissionAuthorizer: GrantedPermissions(),
+            clock: { now },
+            hapticFeedback: {},
+            shouldObserveSystemNotifications: false
+        )
+        let target = VoiceSessionTarget(serverId: UUID(), sessionId: "s-4paths")
+
+        // Path 1: hold release
+        provider.outcomes = [.success("hold")]
+        coord.handlePressBegan(for: target)
+        now += 0.7
+        coord.processTimerTick()
+        XCTAssertEqual(coord.state(for: target), .hold)
+        coord.handlePressEnded(for: target)
+        XCTAssertEqual(coordCaptured.activeCalls.last?.0, false)
+        XCTAssertEqual(coordCaptured.activeCalls.last?.1, .notifyOthersOnDeactivation)
+        coord.handleTranscribingCancel(for: target)
+
+        // Path 2: locked finish
+        provider.outcomes = [.success("locked")]
+        coord.handlePressBegan(for: target)
+        now += 0.2
+        coord.handlePressEnded(for: target)
+        XCTAssertEqual(coord.state(for: target), .locked)
+        coord.handleLockedFinish(for: target)
+        XCTAssertEqual(coordCaptured.activeCalls.last?.0, false)
+        XCTAssertEqual(coordCaptured.activeCalls.last?.1, .notifyOthersOnDeactivation)
+        coord.handleTranscribingCancel(for: target)
+
+        // Path 3: hold-cancel release
+        coord.handlePressBegan(for: target)
+        now += 0.7
+        coord.processTimerTick()
+        coord.handleDragUpward(70, for: target)
+        XCTAssertEqual(coord.state(for: target), .holdCancel)
+        coord.handlePressEnded(for: target)
+        XCTAssertEqual(coordCaptured.activeCalls.last?.0, false)
+        XCTAssertEqual(coordCaptured.activeCalls.last?.1, .notifyOthersOnDeactivation)
+
+        // Path 4: locked cancel
+        coord.handlePressBegan(for: target)
+        now += 0.2
+        coord.handlePressEnded(for: target)
+        XCTAssertEqual(coord.state(for: target), .locked)
+        coord.handleLockedCancel(for: target)
+        XCTAssertEqual(coordCaptured.activeCalls.last?.0, false)
+        XCTAssertEqual(coordCaptured.activeCalls.last?.1, .notifyOthersOnDeactivation)
+
+        // Exact 4 activations + 4 deactivations with .notifyOthersOnDeactivation across the 4 paths
+        XCTAssertEqual(coordCaptured.categoryCalls.count, 4)
+        XCTAssertTrue(coordCaptured.categoryCalls.allSatisfy { $0.0 == .playAndRecord && $0.2 == [.defaultToSpeaker, .allowBluetooth] })
+        XCTAssertEqual(coordCaptured.activeCalls.filter { $0.0 }.count, 4)
+        XCTAssertEqual(coordCaptured.activeCalls.filter { !$0.0 && $0.1 == .notifyOthersOnDeactivation }.count, 4)
     }
 
     // MARK: - Per-Session Failure Retention, Navigation Survival & Cross-Server Isolation
@@ -280,10 +381,13 @@ final class VoiceAudioLifecycleTests: XCTestCase {
         XCTAssertEqual(prompts[targetAS2], "from A-s2")
         XCTAssertEqual(prompts[targetBS1], "from B-s1")
 
-        // (serverA, "s1") error slot and original .m4a file must remain 100% untouched
+        // (serverA, "s1") error slot and original .m4a file must remain 100% untouched, while sibling files were deleted on success
         XCTAssertEqual(coord.state(for: targetAS1).accessibilityValue, "error")
         XCTAssertEqual(coord.state(for: targetAS1).retainedAudioURL, retainedAS1URL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: retainedAS1URL.path))
+        let recordingsDir = VoiceTempFileCleaner.recordingsDirectoryURL(baseTempURL: testTempRoot)
+        let dirFiles = (try? FileManager.default.contentsOfDirectory(atPath: recordingsDir.path)) ?? []
+        XCTAssertEqual(dirFiles, [retainedAS1URL.lastPathComponent], "Sibling session files must be deleted on success while (serverA, s1) retained file remains")
 
         // Return to (serverA, "s1") and retry -> re-uploads exact same URL, deletes file on success, returns to .idle
         provider.outcomes = [.success("recovered A-s1")]
@@ -369,12 +473,13 @@ final class VoiceAudioLifecycleTests: XCTestCase {
         coord.handlePressEnded(for: mainTarget)
         XCTAssertEqual(coord.state(for: mainTarget), .idle)
 
-        // Trigger 3: defensive overwrite before new recording in the SAME session
-        let staleURL = try VoiceTempFileCleaner.makeNewRecordingURL(baseTempURL: testTempRoot)
-        try VoiceSilentAudioFixture.m4aData.write(to: staleURL, options: .atomic)
-        // Simulate a stale retained file in the same session, then reset slot to idle while leaving file?
-        // Better: verify direct defensive overwrite when starting a new recording cleanly removes stale retained file if present
-        coord.handlePressBegan(for: mainTarget)
+        // Trigger 3: defensive overwrite before new recording in the SAME session deletes stale retained file from disk
+        let staleURL = try seedRetainedFile(for: mainTarget, interrupted: false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staleURL.path))
+        XCTAssertEqual(coord.state(for: mainTarget).retainedAudioURL, staleURL)
+        coord.startNewRecordingDefensivelyOverwritingRetained(for: mainTarget)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleURL.path), "Defensive overwrite must delete stale retained audio from disk")
+        XCTAssertEqual(coord.state(for: mainTarget), .arming)
         now += 1.2
         coord.processTimerTick()
         // Trigger 4 counterexample: active recording at 1.2s (>= 0.5s) + .onDisappear -> MUST discard & return .idle, NEVER .interrupted!
@@ -388,8 +493,7 @@ final class VoiceAudioLifecycleTests: XCTestCase {
         coord.handleSessionChanged(serverId: server1Id, oldSessionId: "s-main", newSessionId: "s-other", effectiveOldSessionId: "s-main")
         XCTAssertEqual(coord.state(for: mainTarget), .idle, "Switching session at 1.2s must NEVER enter interrupted")
 
-        // Verify directory has no leftover recordings from above active tests (remove manual staleURL first)
-        VoiceTempFileCleaner.deleteFileIfExists(staleURL)
+        // Verify directory has zero leftover recordings (without any manual test-side deletion of staleURL)
         let dir = VoiceTempFileCleaner.recordingsDirectoryURL(baseTempURL: testTempRoot)
         let remainingAfterActive = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         XCTAssertTrue(remainingAfterActive.isEmpty, "Expected zero leftover recording files, found: \(remainingAfterActive)")
