@@ -1,4 +1,70 @@
 import SwiftUI
+import UIKit
+
+private struct VoiceVocabularyTextView: UIViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let accessibilityIdentifier: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let textView = UITextView()
+        textView.delegate = context.coordinator
+        textView.font = UIFont.preferredFont(forTextStyle: .body)
+        textView.backgroundColor = .clear
+        textView.autocapitalizationType = .none
+        textView.autocorrectionType = .no
+        textView.spellCheckingType = .no
+        textView.textContainerInset = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+        textView.textContainer.lineFragmentPadding = 0
+        textView.accessibilityIdentifier = accessibilityIdentifier
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isScrollEnabled = true
+        textView.text = text
+
+        let placeholderLabel = UILabel()
+        placeholderLabel.text = placeholder
+        placeholderLabel.font = UIFont.preferredFont(forTextStyle: .body)
+        placeholderLabel.textColor = .tertiaryLabel
+        placeholderLabel.numberOfLines = 0
+        placeholderLabel.isUserInteractionEnabled = false
+        placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
+        placeholderLabel.isHidden = !text.isEmpty
+        textView.addSubview(placeholderLabel)
+        NSLayoutConstraint.activate([
+            placeholderLabel.topAnchor.constraint(equalTo: textView.topAnchor, constant: 6),
+            placeholderLabel.leadingAnchor.constraint(equalTo: textView.leadingAnchor),
+            placeholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: textView.trailingAnchor),
+        ])
+        context.coordinator.placeholderLabel = placeholderLabel
+        return textView
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if uiView.text != text {
+            uiView.text = text
+        }
+        context.coordinator.placeholderLabel?.isHidden = !text.isEmpty
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        @Binding var text: String
+        weak var placeholderLabel: UILabel?
+
+        init(text: Binding<String>) {
+            _text = text
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            text = textView.text ?? ""
+            placeholderLabel?.isHidden = !text.isEmpty
+        }
+    }
+}
 
 struct VoiceSettingsView: View {
     @ObservedObject var coordinator: VoiceInputCoordinator
@@ -32,6 +98,7 @@ struct VoiceSettingsView: View {
         }
         .navigationTitle(AppLocalization.localized("Voice Transcription"))
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
         .onAppear {
             loadDraftsForEngine(selectedEngine)
             customVocabularyDraft = coordinator.preferences.customVocabulary
@@ -173,11 +240,13 @@ struct VoiceSettingsView: View {
                 HStack(spacing: 8) {
                     if isAPIKeyVisible {
                         TextField(AppLocalization.localized("Enter API key"), text: $apiKeyDraft)
+                            .textContentType(.oneTimeCode)
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
                             .accessibilityIdentifier("voice-api-key-field")
                     } else {
                         SecureField(AppLocalization.localized("Enter API key"), text: $apiKeyDraft)
+                            .textContentType(.oneTimeCode)
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
                             .accessibilityIdentifier("voice-api-key-field")
@@ -267,23 +336,14 @@ struct VoiceSettingsView: View {
 
     private var vocabularySection: some View {
         Section {
-            ZStack(alignment: .topLeading) {
-                TextEditor(text: $customVocabularyDraft)
-                    .frame(minHeight: 88)
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                    .accessibilityIdentifier("voice-custom-vocab-editor")
-                    .onChange(of: customVocabularyDraft) { _, newValue in
-                        coordinator.preferences.customVocabulary = newValue
-                    }
-
-                if customVocabularyDraft.isEmpty {
-                    Text("Nonlocal, SwiftUI, Keychain, WebSocket")
-                        .foregroundStyle(.tertiary)
-                        .padding(.top, 8)
-                        .padding(.leading, 5)
-                        .allowsHitTesting(false)
-                }
+            VoiceVocabularyTextView(
+                text: $customVocabularyDraft,
+                placeholder: "Nonlocal, SwiftUI, Keychain, WebSocket",
+                accessibilityIdentifier: "voice-custom-vocab-editor"
+            )
+            .frame(minHeight: 88)
+            .onChange(of: customVocabularyDraft) { _, newValue in
+                coordinator.preferences.customVocabulary = newValue
             }
         } header: {
             Text(AppLocalization.localized("Custom Vocabulary (Optional)"))

@@ -43,12 +43,12 @@ public struct VoiceEditorFocusContext {
 @MainActor
 public final class VoiceInputCoordinator: ObservableObject {
     public let preferences: VoiceInputPreferencesStore
-    public let keychainStore: VoiceKeychainStoring
+    public private(set) var keychainStore: VoiceKeychainStoring
     public let tempDirectoryURL: URL
 
-    private let recorderFactory: () -> VoiceAudioRecording
-    private let providerFactory: () -> VoiceASRProviding
-    private let permissionAuthorizer: VoicePermissionAuthorizing
+    private var recorderFactory: () -> VoiceAudioRecording
+    private var providerFactory: () -> VoiceASRProviding
+    private var permissionAuthorizer: VoicePermissionAuthorizing
     private let clock: () -> TimeInterval
     private let hapticFeedback: () -> Void
     private let fileManager: FileManager
@@ -184,6 +184,22 @@ public final class VoiceInputCoordinator: ObservableObject {
         }
         recordTransition(state.accessibilityValue)
     }
+
+    #if DEBUG
+    public func installDebugHarness(
+        keychainStore: VoiceKeychainStoring,
+        recorderFactory: @escaping () -> VoiceAudioRecording,
+        providerFactory: @escaping () -> VoiceASRProviding,
+        permissionAuthorizer: VoicePermissionAuthorizing
+    ) {
+        self.keychainStore = keychainStore
+        self.recorderFactory = recorderFactory
+        self.providerFactory = providerFactory
+        self.permissionAuthorizer = permissionAuthorizer
+        self.recentStateTransitions = []
+        self.permissionDeniedAlertMessage = nil
+    }
+    #endif
 
     // MARK: - Press & Gesture Entry Points
 

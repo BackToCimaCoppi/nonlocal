@@ -1492,7 +1492,7 @@ final class AgmenteUITests: XCTestCase {
         XCTAssertTrue(settingsAction.waitForExistence(timeout: 5), "SC-AC-056: Expected settingsMenuAction")
         settingsAction.tap()
         XCTAssertTrue(app.buttons["settings-language-button"].waitForExistence(timeout: 8), "SC-AC-056: Expected Language section in Settings")
-        let devToggle = app.switches.firstMatch
+        let devToggle = app.switches["settings-dev-mode-toggle"].firstMatch
         XCTAssertTrue(devToggle.waitForExistence(timeout: 8), "SC-AC-056: Expected Developer mode toggle in Settings")
         XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", removedProtocolLabel)).firstMatch.exists, "SC-AC-056: Must have zero removed protocol logging in Settings")
         XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "Feedback")).firstMatch.exists, "SC-AC-056: Must have zero Send Feedback in Settings")
