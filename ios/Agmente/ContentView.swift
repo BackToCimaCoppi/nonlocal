@@ -217,7 +217,10 @@ private extension ContentView {
     }
 
     func settingsSheet() -> some View {
-        SettingsView(devModeEnabled: $model.devModeEnabled)
+        SettingsView(
+            devModeEnabled: $model.devModeEnabled,
+            voiceCoordinator: model.voiceInputCoordinator
+        )
     }
 
     @ToolbarContentBuilder

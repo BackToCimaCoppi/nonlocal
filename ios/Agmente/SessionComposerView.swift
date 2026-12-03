@@ -362,6 +362,15 @@ extension SessionDetailView {
         }
 
         return VStack(alignment: .leading, spacing: 0) {
+            // Optional Tier 0: Image attachment preview strip positioned above all action buttons
+            if !sessionViewModel.attachedImages.isEmpty {
+                imageAttachmentPreview
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("acp-image-preview-strip")
+                    .reportComposerLayoutAnchor("acp-image-preview-strip")
+                    .padding(.bottom, 8)
+            }
+
             // Tier 1: Non-scrolling equal-width pure-icon action button row
             HStack(spacing: 8) {
                 if !sessionViewModel.availableModes.isEmpty {
@@ -397,11 +406,19 @@ extension SessionDetailView {
             .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("acp-composer-toolbar")
+            .reportComposerLayoutAnchor("acp-composer-toolbar")
 
-            // Optional Tier 1.5: Image attachment preview strip between action row and input row
-            if !sessionViewModel.attachedImages.isEmpty {
-                imageAttachmentPreview
-                    .padding(.top, 8)
+            // Optional Tier 1.8: Toggleable full-width voice input bar
+            if model.voiceInputCoordinator.isVoiceBarVisible {
+                VoiceInputBarView(
+                    coordinator: model.voiceInputCoordinator,
+                    target: VoiceSessionTarget(
+                        serverId: serverViewModel.id,
+                        sessionId: serverViewModel.sessionId
+                    )
+                )
+                .reportComposerLayoutAnchor("acp-voice-bar")
+                .padding(.top, 8)
             }
 
             // Tier 2: Input editor + Send/Stop button
@@ -465,6 +482,7 @@ extension SessionDetailView {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .reportComposerLayoutAnchor("acp-prompt-editor")
 
                 Button {
                     if serverViewModel.isStreaming {
@@ -492,6 +510,7 @@ extension SessionDetailView {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("acp-send-button")
                 .accessibilityValue(Text(verbatim: serverViewModel.isStreaming ? "stop" : "send"))
+                .reportComposerLayoutAnchor("acp-send-button")
             }
             .padding(.top, 8)
 
@@ -580,6 +599,7 @@ extension SessionDetailView {
             .accessibilityIdentifier("acp-usage-badge")
             .accessibilityLabel(ComposerFormatting.usageAccessibilityLabel(sessionViewModel.usage))
             .accessibilityValue(compactUsage)
+            .reportComposerLayoutAnchor("acp-usage-badge")
         }
         .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
         .allowsHitTesting(false)
@@ -868,5 +888,32 @@ extension SessionDetailView {
 
     func colorForMode(_ modeId: String?) -> Color {
         ComposerFormatting.foregroundColor(for: ComposerFormatting.modeStyle(for: modeId).tone)
+    }
+}
+
+#if DEBUG
+struct ComposerLayoutAnchorFramesKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+#endif
+
+extension View {
+    @ViewBuilder
+    func reportComposerLayoutAnchor(_ identifier: String) -> some View {
+        #if DEBUG
+        self.background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: ComposerLayoutAnchorFramesKey.self,
+                    value: [identifier: proxy.frame(in: .global)]
+                )
+            }
+        )
+        #else
+        self
+        #endif
     }
 }

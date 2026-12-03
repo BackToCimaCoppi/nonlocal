@@ -536,4 +536,48 @@ final class StripCodexArchitectureAuditTests: XCTestCase {
         }
         XCTAssertTrue(staleHits.isEmpty, "SC-AC-012 retained docs stale contract hits:\n\(staleHits.joined(separator: "\n"))")
     }
+
+    // MARK: - Voice Module Unidirectional Architecture & Isolation Audit
+
+    func testVoiceModuleArchitectureIsolationAndSessionDetailBodyWiring() throws {
+        let voiceDir = iosRoot.appendingPathComponent("Agmente/Voice", isDirectory: true)
+        let voiceSwiftFiles = allFiles(under: voiceDir, extensions: ["swift"])
+        XCTAssertGreaterThanOrEqual(voiceSwiftFiles.count, 10, "Expected modular Voice/*.swift files")
+
+        let auditedFiles = voiceSwiftFiles + [
+            iosRoot.appendingPathComponent("Agmente/SessionDetailView.swift"),
+            iosRoot.appendingPathComponent("Agmente/SessionComposerView.swift"),
+            iosRoot.appendingPathComponent("Agmente/SettingsView.swift"),
+        ]
+
+        // 1. Zero model.selectedServerId, zero activeViewingSessionId, zero BridgeServerValidator.isLocalNetworkHost, zero AppKit/macOS macros
+        let forbiddenInVoiceAndViews = [
+            "model.selectedServerId",
+            "activeViewingSessionId",
+            "BridgeServerValidator.isLocalNetworkHost",
+            "#if os(macOS)",
+            "canImport(AppKit)",
+            "import AppKit",
+            "targetEnvironment(macCatalyst)",
+        ]
+        let hits = scanFiles(auditedFiles, forForbiddenLiterals: forbiddenInVoiceAndViews)
+        XCTAssertTrue(hits.isEmpty, "Voice architecture isolation violations:\n\(hits.joined(separator: "\n"))")
+
+        // 2. SessionDetailView.body (before private extension) must attach .onChange(of: serverViewModel.sessionId) for voice handling
+        let detailSource = try String(
+            contentsOf: iosRoot.appendingPathComponent("Agmente/SessionDetailView.swift"),
+            encoding: .utf8
+        )
+        let bodyMarkerRange = try XCTUnwrap(detailSource.range(of: "var body: some View"))
+        let extensionMarkerRange = try XCTUnwrap(detailSource.range(of: "private extension SessionDetailView"))
+        let bodySection = String(detailSource[bodyMarkerRange.lowerBound..<extensionMarkerRange.lowerBound])
+        XCTAssertTrue(
+            bodySection.contains(".onChange(of: serverViewModel.sessionId)"),
+            "SessionDetailView.body must directly attach .onChange(of: serverViewModel.sessionId) on the live rendered body"
+        )
+        XCTAssertTrue(
+            bodySection.contains("voiceInputCoordinator.handleSessionChanged"),
+            "SessionDetailView.body .onChange(of: serverViewModel.sessionId) must notify voiceInputCoordinator"
+        )
+    }
 }

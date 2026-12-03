@@ -59,6 +59,7 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
 
     var serverViewModels: [UUID: ServerViewModel] = [:]
     private var serverViewModelCancellables: [UUID: AnyCancellable] = [:]
+    private var voiceCoordinatorCancellable: AnyCancellable?
 
     var onSessionDeletedPop: ((UUID, String) -> Void)?
 
@@ -473,6 +474,10 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
             self?.markServerProtocolIncompatible(serverId: sid, reason: reason)
         }
         syncCoordinator.onChange = { [weak self] in self?.objectWillChange.send() }
+
+        voiceCoordinatorCancellable = voiceInputCoordinator.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
 
         voiceInputCoordinator.resolveLiveSession = { [weak self] target in
             guard let self, let svm = self.serverViewModels[target.serverId] else { return nil }

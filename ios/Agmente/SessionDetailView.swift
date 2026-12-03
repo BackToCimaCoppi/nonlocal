@@ -214,6 +214,18 @@ struct SessionDetailView: View {
             }
         }
         .overlay(alignment: .bottom) {
+            let currentVoiceTarget = VoiceSessionTarget(
+                serverId: serverViewModel.id,
+                sessionId: serverViewModel.sessionId
+            )
+            if model.voiceInputCoordinator.isHoldCancelActive(for: currentVoiceTarget) {
+                VoiceCancelFloatingCapsuleView()
+                    .padding(.bottom, composerHeight + 14)
+                    .allowsHitTesting(false)
+                    .zIndex(5)
+            }
+        }
+        .overlay(alignment: .bottom) {
             if showCopiedToast {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
@@ -457,9 +469,81 @@ struct SessionDetailView: View {
                 Text(message)
             }
         }
+        .alert(
+            AppLocalization.localized("Voice Permission Required"),
+            isPresented: Binding(
+                get: { model.voiceInputCoordinator.permissionDeniedAlertMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        model.voiceInputCoordinator.permissionDeniedAlertMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button(AppLocalization.localized("Open Settings")) {
+                model.voiceInputCoordinator.permissionDeniedAlertMessage = nil
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button(AppLocalization.localized("Cancel"), role: .cancel) {
+                model.voiceInputCoordinator.permissionDeniedAlertMessage = nil
+            }
+        } message: {
+            if let message = model.voiceInputCoordinator.permissionDeniedAlertMessage {
+                Text(message)
+            }
+        }
+        .onAppear {
+            bindVoiceEditorFocusProvider()
+        }
+        .onChange(of: serverViewModel.sessionId) { oldId, newId in
+            let effectiveOld = serverViewModel.effectiveSessionId(for: oldId)
+            model.voiceInputCoordinator.handleSessionChanged(
+                serverId: serverViewModel.id,
+                oldSessionId: oldId,
+                newSessionId: newId,
+                effectiveOldSessionId: effectiveOld
+            )
+            bindVoiceEditorFocusProvider()
+        }
         .onDisappear {
             copiedToastTask?.cancel()
             copiedToastTask = nil
+            model.voiceInputCoordinator.activeEditorFocusContextProvider = nil
+            model.voiceInputCoordinator.handleViewDisappeared(
+                for: VoiceSessionTarget(
+                    serverId: serverViewModel.id,
+                    sessionId: serverViewModel.sessionId
+                )
+            )
+        }
+    }
+
+    private func bindVoiceEditorFocusProvider() {
+        let boundServerId = serverViewModel.id
+        model.voiceInputCoordinator.activeEditorFocusContextProvider = { target in
+            guard target.serverId == boundServerId,
+                  target.sessionId == serverViewModel.sessionId,
+                  isTextEditorFocused else {
+                return nil
+            }
+            let selectionRange = VoiceDraftTextMerger.extractUTF16Range(
+                in: sessionViewModel.promptText,
+                from: promptSelection,
+                fallbackOffset: lastValidCursorUTF16Offset
+            )
+            return VoiceEditorFocusContext(
+                isFocused: true,
+                selectionUTF16Range: selectionRange,
+                onCursorUpdated: { newOffset in
+                    lastValidCursorUTF16Offset = newOffset
+                    promptSelection = VoiceDraftTextMerger.makeTextSelection(
+                        in: sessionViewModel.promptText,
+                        utf16Offset: newOffset
+                    )
+                }
+            )
         }
     }
 }

@@ -15,5 +15,9 @@
         <string>Nonlocal needs access to your photo library to attach images to messages.</string>
         <key>NSLocalNetworkUsageDescription</key>
         <string>Nonlocal needs access to your local network to reach ACP agents running on your computer.</string>
+        <key>NSMicrophoneUsageDescription</key>
+        <string>Nonlocal needs access to your microphone to record voice input for transcription.</string>
+        <key>NSSpeechRecognitionUsageDescription</key>
+        <string>Nonlocal uses Apple Speech Recognition to transcribe your recorded voice input when Apple Speech is selected.</string>
 </dict>
 </plist>

@@ -1,110 +1,214 @@
 {
-  "sourceLanguage" : "en",
-  "strings" : {
-    "NSLocalNetworkUsageDescription" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal benötigt Zugriff auf Ihr lokales Netzwerk, um ACP-Agenten auf Ihrem Computer zu erreichen."
+  "sourceLanguage": "en",
+  "strings": {
+    "NSLocalNetworkUsageDescription": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal benötigt Zugriff auf Ihr lokales Netzwerk, um ACP-Agenten auf Ihrem Computer zu erreichen."
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal needs access to your local network to reach ACP agents running on your computer."
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal needs access to your local network to reach ACP agents running on your computer."
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal necesita acceso a tu red local para conectarse a los agentes ACP que se ejecutan en tu ordenador."
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal necesita acceso a tu red local para conectarse a los agentes ACP que se ejecutan en tu ordenador."
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal a besoin d'accéder à votre réseau local pour joindre les agents ACP exécutés sur votre ordinateur."
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal a besoin d'accéder à votre réseau local pour joindre les agents ACP exécutés sur votre ordinateur."
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal이 컴퓨터에서 실행 중인 ACP 에이전트에 연결하려면 로컬 네트워크 접근 권한이 필요합니다."
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal이 컴퓨터에서 실행 중인 ACP 에이전트에 연결하려면 로컬 네트워크 접근 권한이 필요합니다."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal требуется доступ к локальной сети для подключения к агентам ACP на вашем компьютере."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal требуется доступ к локальной сети для подключения к агентам ACP на вашем компьютере."
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal 需要访问您的本地网络以连接电脑上运行的 ACP 代理。"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal 需要访问您的本地网络以连接电脑上运行的 ACP 代理。"
           }
         },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal 需要存取您的區域網路以連線至電腦上執行的 ACP 代理程式。"
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal 需要存取您的區域網路以連線至電腦上執行的 ACP 代理程式。"
           }
         }
       }
     },
-    "NSPhotoLibraryUsageDescription" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal benötigt Zugriff auf Ihre Fotomediathek, um Bilder an Nachrichten anzuhängen."
+    "NSMicrophoneUsageDescription": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal benötigt Zugriff auf Ihr Mikrofon, um Spracheingaben aufzunehmen und zu transkribieren."
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal needs access to your photo library to attach images to messages."
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal needs access to your microphone to record voice input for transcription."
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal necesita acceso a tu fototeca para adjuntar imágenes a los mensajes."
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal necesita acceso al micrófono para grabar tu voz y transcribirla."
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal a besoin d'accéder à votre photothèque pour joindre des images aux messages."
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal a besoin d'accéder à votre microphone pour enregistrer votre voix et la transcrire."
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal이 메시지에 이미지를 첨부하려면 사진 보관함 접근 권한이 필요합니다."
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal이 음성 입력을 녹음하고 전사하려면 마이크 접근 권한이 필요합니다."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal требуется доступ к вашей медиатеке, чтобы прикреплять изображения к сообщениям."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal требуется доступ к микрофону для записи голосового ввода и его расшифровки."
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal 需要访问您的照片图库以在消息中附加图片。"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal 需要访问您的麦克风以录制语音并进行转写。"
           }
         },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nonlocal 需要存取您的照片圖庫以在訊息中附加圖片。"
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal 需要存取您的麥克風以錄製語音並進行轉寫。"
+          }
+        }
+      }
+    },
+    "NSPhotoLibraryUsageDescription": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal benötigt Zugriff auf Ihre Fotomediathek, um Bilder an Nachrichten anzuhängen."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal needs access to your photo library to attach images to messages."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal necesita acceso a tu fototeca para adjuntar imágenes a los mensajes."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal a besoin d'accéder à votre photothèque pour joindre des images aux messages."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal이 메시지에 이미지를 첨부하려면 사진 보관함 접근 권한이 필요합니다."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal требуется доступ к вашей медиатеке, чтобы прикреплять изображения к сообщениям."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal 需要访问您的照片图库以在消息中附加图片。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal 需要存取您的照片圖庫以在訊息中附加圖片。"
+          }
+        }
+      }
+    },
+    "NSSpeechRecognitionUsageDescription": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal verwendet die Apple-Spracherkennung zur Transkription Ihrer Aufnahmen, wenn Apple Speech ausgewählt ist."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal uses Apple Speech Recognition to transcribe your recorded voice input when Apple Speech is selected."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal usa el reconocimiento de voz de Apple para transcribir tus grabaciones cuando seleccionas Apple Speech."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal utilise la reconnaissance vocale d'Apple pour transcrire vos enregistrements lorsque Apple Speech est sélectionné."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple 음성이 선택된 경우 Nonlocal은 녹음된 음성을 전사하기 위해 음성 인식 권한을 사용합니다."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonlocal использует распознавание речи Apple для расшифровки голосового ввода при выборе движка Apple Speech."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择苹果原生语音时，Nonlocal 需要使用语音识别权限来转写您录制的语音。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選擇蘋果原生語音時，Nonlocal 需要使用語音辨識權限來轉寫您錄製的語音。"
           }
         }
       }
     }
   },
-  "version" : "1.0"
+  "version": "1.0"
 }

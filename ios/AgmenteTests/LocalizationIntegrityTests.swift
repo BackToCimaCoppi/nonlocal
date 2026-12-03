@@ -54,6 +54,10 @@ final class LocalizationIntegrityTests: XCTestCase {
         let infoCatalog = try loadCatalog(at: infoPlistCatalogURL)
         XCTAssertNotNil(infoCatalog["NSPhotoLibraryUsageDescription"], "InfoPlist.xcstrings must contain NSPhotoLibraryUsageDescription")
         XCTAssertNotNil(infoCatalog["NSLocalNetworkUsageDescription"], "InfoPlist.xcstrings must contain NSLocalNetworkUsageDescription")
+        XCTAssertNotNil(infoCatalog["NSMicrophoneUsageDescription"], "InfoPlist.xcstrings must contain NSMicrophoneUsageDescription")
+        XCTAssertNotNil(infoCatalog["NSSpeechRecognitionUsageDescription"], "InfoPlist.xcstrings must contain NSSpeechRecognitionUsageDescription")
+        XCTAssertTrue(infoPlist.contains("NSMicrophoneUsageDescription"), "Info.plist must contain NSMicrophoneUsageDescription")
+        XCTAssertTrue(infoPlist.contains("NSSpeechRecognitionUsageDescription"), "Info.plist must contain NSSpeechRecognitionUsageDescription")
         try validateCatalog(infoCatalog, catalogName: "InfoPlist.xcstrings")
 
         // 4. Localizable.xcstrings: 8-language translated, CLDR plurals, placeholders, zero ja, zero Agmente/Gofer
@@ -62,27 +66,29 @@ final class LocalizationIntegrityTests: XCTestCase {
         XCTAssertGreaterThan(localizableCatalog.count, 100, "Localizable.xcstrings must not be empty")
         try validateCatalog(localizableCatalog, catalogName: "Localizable.xcstrings")
 
-        // Verify CLDR plural completeness on "%lld files changed"
-        let filesChangedEntry = try XCTUnwrap(
-            localizableCatalog["%lld files changed"] as? [String: Any],
-            "Localizable.xcstrings must contain plural key '%lld files changed'"
-        )
-        let fcLocs = try XCTUnwrap(filesChangedEntry["localizations"] as? [String: Any])
-        for lang in requiredLanguages {
-            let langObj = try XCTUnwrap(fcLocs[lang] as? [String: Any], "Missing \(lang) in '%lld files changed'")
-            let variations = try XCTUnwrap(langObj["variations"] as? [String: Any], "Missing variations in \(lang)")
-            let plural = try XCTUnwrap(variations["plural"] as? [String: Any], "Missing plural in \(lang)")
-            let expectedForms: Set<String>
-            switch lang {
-            case "ru": expectedForms = ["one", "few", "many", "other"]
-            case "en", "es", "fr", "de": expectedForms = ["one", "other"]
-            default: expectedForms = ["other"]
-            }
-            let actualForms = Set(plural.keys)
-            XCTAssertTrue(
-                expectedForms.isSubset(of: actualForms),
-                "CLDR plural forms for \(lang) missing: expected \(expectedForms), got \(actualForms)"
+        // Verify CLDR plural completeness on "%lld files changed" and "%lld seconds remaining"
+        for pluralKey in ["%lld files changed", "%lld seconds remaining"] {
+            let entry = try XCTUnwrap(
+                localizableCatalog[pluralKey] as? [String: Any],
+                "Localizable.xcstrings must contain plural key '\(pluralKey)'"
             )
+            let fcLocs = try XCTUnwrap(entry["localizations"] as? [String: Any])
+            for lang in requiredLanguages {
+                let langObj = try XCTUnwrap(fcLocs[lang] as? [String: Any], "Missing \(lang) in '\(pluralKey)'")
+                let variations = try XCTUnwrap(langObj["variations"] as? [String: Any], "Missing variations in \(lang) for '\(pluralKey)'")
+                let plural = try XCTUnwrap(variations["plural"] as? [String: Any], "Missing plural in \(lang) for '\(pluralKey)'")
+                let expectedForms: Set<String>
+                switch lang {
+                case "ru": expectedForms = ["one", "few", "many", "other"]
+                case "en", "es", "fr", "de": expectedForms = ["one", "other"]
+                default: expectedForms = ["other"]
+                }
+                let actualForms = Set(plural.keys)
+                XCTAssertTrue(
+                    expectedForms.isSubset(of: actualForms),
+                    "CLDR plural forms for \(lang) in '\(pluralKey)' missing: expected \(expectedForms), got \(actualForms)"
+                )
+            }
         }
     }
 
@@ -228,6 +234,74 @@ final class LocalizationIntegrityTests: XCTestCase {
             "AC-60: Missing explicit V5 localization keys in Localizable.xcstrings: \(missingKeys)"
         )
         try validateCatalog(subsetCatalog, catalogName: "Localizable.xcstrings (V5 AC-60)")
+    }
+
+    // MARK: - Voice Input & ASR Required 8-Language Keys
+
+    func testVoiceInputRequiredKeysExistAndTranslatedAcross8Languages() throws {
+        let localizableCatalogURL = iosRoot.appendingPathComponent("Agmente/Resources/Localizable.xcstrings")
+        let localizableCatalog = try loadCatalog(at: localizableCatalogURL)
+
+        let requiredVoiceKeys: [String] = [
+            "Voice Input",
+            "Show Voice Input Bar",
+            "Voice Transcription",
+            "Transcription Engine",
+            "Apple Speech",
+            "Alibaba DashScope",
+            "Volcengine Doubao Flash",
+            "OpenAI-Compatible",
+            "Endpoint & Credentials",
+            "Endpoint URL",
+            "Model Name",
+            "Resource ID",
+            "API Key",
+            "API Key (Optional on LAN)",
+            "Enter API key",
+            "Hide API key",
+            "Show API key",
+            "Remove spoken fillers (enable_ddc)",
+            "Test Connection",
+            "Connected (%lld ms)",
+            "Custom Vocabulary (Optional)",
+            "Release finger to cancel recording",
+            "Release to transcribe · Slide up to cancel",
+            "Release to cancel",
+            "Finish",
+            "Transcribing (%@)...",
+            "%@ · Audio preserved, tap Retry",
+            "Discard",
+            "Recording interrupted (%@)",
+            "Audio preserved and ready to transcribe",
+            "Transcribe",
+            "Cloud API key not configured",
+            "Configure it in Home Settings -> Voice Transcription",
+            "Invalid voice configuration",
+            "Got It",
+            "Invalid ASR endpoint URL.",
+            "Public ASR endpoints must use HTTPS.",
+            "API key is required for the selected engine.",
+            "Transcription timed out. Audio was preserved.",
+            "Voice Permission Required",
+            "Open Settings",
+            "%lld seconds remaining",
+        ]
+
+        var missingKeys: [String] = []
+        var subsetCatalog: [String: Any] = [:]
+        for key in requiredVoiceKeys {
+            if let entry = localizableCatalog[key] {
+                subsetCatalog[key] = entry
+            } else {
+                missingKeys.append(key)
+            }
+        }
+
+        XCTAssertTrue(
+            missingKeys.isEmpty,
+            "Missing required voice localization keys in Localizable.xcstrings: \(missingKeys)"
+        )
+        try validateCatalog(subsetCatalog, catalogName: "Localizable.xcstrings (Voice)")
     }
 
     // MARK: - Helpers
