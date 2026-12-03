@@ -20,6 +20,7 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
     let syncCoordinator: BridgeSyncCoordinator
     let quotaManager: QuotaManager
     let chatCache: ChatMessageCache
+    let voiceInputCoordinator: VoiceInputCoordinator
 
     // MARK: - Top-Level Observable State
 
@@ -348,7 +349,14 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
         projectStore: ProjectStore? = nil,
         shouldStartNetworkMonitoring: Bool = true,
         shouldConnectOnStartup: Bool = true,
-        quotaClock: any QuotaUsageClock = SystemQuotaUsageClock()
+        quotaClock: any QuotaUsageClock = SystemQuotaUsageClock(),
+        voiceKeychainStore: VoiceKeychainStoring = SystemVoiceKeychainStore(),
+        voiceTempDirectoryURL: URL = FileManager.default.temporaryDirectory,
+        shouldSweepVoiceOrphansOnInit: Bool? = nil,
+        voiceRecorderFactory: (() -> VoiceAudioRecording)? = nil,
+        voiceProviderFactory: (() -> VoiceASRProviding)? = nil,
+        voicePermissionAuthorizer: VoicePermissionAuthorizing = SystemVoicePermissionAuthorizer(),
+        voiceClock: @escaping () -> TimeInterval = { Date().timeIntervalSinceReferenceDate }
     ) {
         self.storage = storage
         self.defaults = defaults
@@ -363,6 +371,17 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
         )
         self.syncCoordinator = BridgeSyncCoordinator()
         self.quotaManager = QuotaManager(store: QuotaUsageStore(defaults: defaults), clock: quotaClock)
+        let effectiveSweepVoiceOrphans = shouldSweepVoiceOrphansOnInit ?? (defaults === UserDefaults.standard)
+        self.voiceInputCoordinator = VoiceInputCoordinator(
+            defaults: defaults,
+            keychainStore: voiceKeychainStore,
+            tempDirectoryURL: voiceTempDirectoryURL,
+            shouldSweepOrphansOnInit: effectiveSweepVoiceOrphans,
+            recorderFactory: voiceRecorderFactory,
+            providerFactory: voiceProviderFactory,
+            permissionAuthorizer: voicePermissionAuthorizer,
+            clock: voiceClock
+        )
 
         Self.migrateLegacyConnectionDefaultsIfNeeded(defaults: defaults)
         Self.cleanupLegacyArtifactsIfNeeded(defaults: defaults)
@@ -454,6 +473,24 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
             self?.markServerProtocolIncompatible(serverId: sid, reason: reason)
         }
         syncCoordinator.onChange = { [weak self] in self?.objectWillChange.send() }
+
+        voiceInputCoordinator.resolveLiveSession = { [weak self] target in
+            guard let self, let svm = self.serverViewModels[target.serverId] else { return nil }
+            let resolvedId = svm.effectiveSessionId(for: target.sessionId)
+            guard !resolvedId.isEmpty else { return nil }
+            let isAlive = svm.sessionSummaries.contains(where: { $0.id == resolvedId })
+                || svm.isPendingSessionId(resolvedId)
+            return VoiceLiveSessionHandle(
+                effectiveSessionId: resolvedId,
+                isAlive: isAlive,
+                readPrompt: { [weak svm] in
+                    svm?.sessionViewModel(for: resolvedId).promptText ?? ""
+                },
+                writePrompt: { [weak svm] updated in
+                    svm?.sessionViewModel(for: resolvedId).promptText = updated
+                }
+            )
+        }
     }
 
     // MARK: - ServerViewModel Management
@@ -495,6 +532,12 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
             if self.sessionCache[config.id] == prunedSessionId {
                 self.sessionCache.removeValue(forKey: config.id)
             }
+        }
+        serverVM.onSessionsPruned = { [weak self] prunedSessionIds in
+            self?.voiceInputCoordinator.handleSessionsDeleted(serverId: config.id, sessionIds: prunedSessionIds)
+        }
+        serverVM.onSessionMigrated = { [weak self] placeholderId, resolvedId in
+            self?.voiceInputCoordinator.handleSessionMigrated(serverId: config.id, from: placeholderId, to: resolvedId)
         }
         if config.id == activeViewingServerId {
             serverVM.activeViewingSessionId = activeViewingSessionId
@@ -714,6 +757,7 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
 
     func deleteServer(_ id: UUID) {
         convergeStreamingSessions(for: id)
+        voiceInputCoordinator.handleServerDeleted(serverId: id)
         storage.deleteServer(id: id)
         servers.removeAll { $0.id == id }
         if defaults.string(forKey: lastServerKey) == id.uuidString {
@@ -875,6 +919,7 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
     func handleScenePhaseChanged(_ phase: ScenePhase) {
         connectionPool.handleScenePhaseChanged(phase, servers: servers)
         quotaManager.handleScenePhaseChanged(phase)
+        voiceInputCoordinator.handleScenePhaseChanged(phase)
         objectWillChange.send()
     }
 
@@ -1820,6 +1865,7 @@ final class AppViewModel: ObservableObject, ServerConnectionSlotDelegateOwner, A
 
     func applyImmediateSessionDeletion(sessionId sid: String, serverId: UUID) {
         guard !sid.isEmpty else { return }
+        voiceInputCoordinator.handleSessionsDeleted(serverId: serverId, sessionIds: [sid])
         serverViewModels[serverId]?.deleteSession(sid)
         if sessionCache[serverId] == sid {
             sessionCache.removeValue(forKey: serverId)

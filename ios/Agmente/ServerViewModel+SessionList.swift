@@ -279,6 +279,9 @@ extension ServerViewModel {
         _ = storage?.pruneSessions(forServerId: id, keeping: keep)
         unreadTracker.pruneSessions(keeping: keep)
 
+        if !allRemoved.isEmpty {
+            onSessionsPruned?(allRemoved)
+        }
         if let activePrunedId {
             onActiveSessionPruned?(activePrunedId)
         }
@@ -465,6 +468,7 @@ extension ServerViewModel {
         // Migrate caches if ID changed (merges if resolvedId VM already exists)
         if resolvedId != placeholderId {
             migrateSessionRuntimeState(from: placeholderId, to: resolvedId)
+            onSessionMigrated?(placeholderId, resolvedId)
         }
 
         let resolvedVM = sessionViewModel(for: resolvedId)

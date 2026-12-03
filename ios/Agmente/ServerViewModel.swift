@@ -347,6 +347,8 @@ final class ServerViewModel: ObservableObject, Identifiable {
     var hasCompletedNonlocalSync: Bool = false
     var deferredCompleteSessionList: (sessions: [SessionSummary], generation: UInt64)?
     var onActiveSessionPruned: ((String) -> Void)?
+    var onSessionsPruned: ((Set<String>) -> Void)?
+    var onSessionMigrated: ((String, String) -> Void)?
 
     var hasInitialSyncPendingClosure: (() -> Bool)?
     var initialSyncBarrier: (() async -> Void)?
