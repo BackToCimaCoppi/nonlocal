@@ -661,10 +661,31 @@ final class VoiceASRProvidersTests: XCTestCase {
         )
         XCTAssertFalse(dashBad200.succeeded)
 
-        // Negative: Doubao HTTP 200 with 20000003 / 45000001 / missing status header
+        // Doubao live-verified silence probe status code 20000003 on HTTP 200 succeeds in connection test
+        MockVoiceURLProtocol.handler = { req, _ in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["X-Api-Status-Code": "20000003", "X-Api-Message": "[Normal silence audio] no valid speech in audio"]
+            )!
+            return (resp, Data("{\"result\":{\"text\":\"\"}}".utf8))
+        }
+        let doubaoSilenceOk = await coord.testConnection(
+            engine: .doubao,
+            baseURL: VoiceASREngine.doubao.defaultBaseURL,
+            model: "",
+            resourceId: VoiceASREngine.doubao.defaultResourceId,
+            apiKey: tempKey,
+            enableDDC: true
+        )
+        XCTAssertTrue(doubaoSilenceOk.succeeded)
+        XCTAssertGreaterThanOrEqual(doubaoSilenceOk.latencyMs ?? -1, 0)
+
+        // Negative: Doubao HTTP 200 with 45000001 / 45000030 / missing status header
         for header: [String: String]? in [
-            ["X-Api-Status-Code": "20000003"],
             ["X-Api-Status-Code": "45000001"],
+            ["X-Api-Status-Code": "45000030"],
             nil,
         ] {
             MockVoiceURLProtocol.handler = { req, _ in

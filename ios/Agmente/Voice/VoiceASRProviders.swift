@@ -252,6 +252,7 @@ public final class DashScopeASRProvider: VoiceASRProviding, @unchecked Sendable 
 
 public final class DoubaoFlashASRProvider: VoiceASRProviding, @unchecked Sendable {
     public static let successStatusCode = "20000000"
+    public static let silenceProbeStatusCode = "20000003"
 
     private let session: URLSession
 
@@ -260,6 +261,14 @@ public final class DoubaoFlashASRProvider: VoiceASRProviding, @unchecked Sendabl
     }
 
     public func transcribe(audioURL: URL, config: VoiceASRRequestConfig) async throws -> String {
+        try await sendRequest(audioURL: audioURL, config: config, allowSilenceProbeStatus: false)
+    }
+
+    private func sendRequest(
+        audioURL: URL,
+        config: VoiceASRRequestConfig,
+        allowSilenceProbeStatus: Bool
+    ) async throws -> String {
         let effectiveBase = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? VoiceASREngine.doubao.defaultBaseURL
             : config.baseURL
@@ -279,6 +288,7 @@ public final class DoubaoFlashASRProvider: VoiceASRProviding, @unchecked Sendabl
         var requestObject: [String: Any] = [
             "model_name": "bigmodel",
             "enable_itn": true,
+            "enable_punc": true,
             "enable_ddc": config.enableDDC,
         ]
         if !config.vocabulary.isEmpty {
@@ -322,7 +332,9 @@ public final class DoubaoFlashASRProvider: VoiceASRProviding, @unchecked Sendabl
         let statusMessage = httpResponse.value(forHTTPHeaderField: "X-Api-Message")?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-        guard statusCode == Self.successStatusCode else {
+        let acceptedStatus = statusCode == Self.successStatusCode
+            || (allowSilenceProbeStatus && statusCode == Self.silenceProbeStatusCode)
+        guard acceptedStatus else {
             let codeLabel = statusCode.isEmpty ? "MISSING" : statusCode
             let detail = statusMessage.isEmpty ? (String(data: data, encoding: .utf8) ?? "") : statusMessage
             throw VoiceASRError.providerStatus(codeLabel, detail)
@@ -340,7 +352,10 @@ public final class DoubaoFlashASRProvider: VoiceASRProviding, @unchecked Sendabl
         await VoiceConnectionTestHelper.run(
             provider: self,
             config: config,
-            storedKeys: storedKeys
+            storedKeys: storedKeys,
+            probe: { url, cfg in
+                try await self.sendRequest(audioURL: url, config: cfg, allowSilenceProbeStatus: true)
+            }
         )
     }
 }
@@ -628,7 +643,8 @@ public enum VoiceConnectionTestHelper {
         provider: VoiceASRProviding,
         config: VoiceASRRequestConfig,
         storedKeys: [String],
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        probe: ((URL, VoiceASRRequestConfig) async throws -> String)? = nil
     ) async -> VoiceConnectionTestResult {
         let effectiveBase = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? config.engine.defaultBaseURL
@@ -689,7 +705,11 @@ public enum VoiceConnectionTestHelper {
 
         let start = Date()
         do {
-            _ = try await provider.transcribe(audioURL: probeURL, config: config)
+            if let probe {
+                _ = try await probe(probeURL, config)
+            } else {
+                _ = try await provider.transcribe(audioURL: probeURL, config: config)
+            }
             let elapsedMs = max(0, Int(Date().timeIntervalSince(start) * 1000.0))
             return VoiceConnectionTestResult(
                 succeeded: true,
