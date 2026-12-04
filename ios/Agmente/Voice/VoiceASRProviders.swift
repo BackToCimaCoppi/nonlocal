@@ -172,7 +172,12 @@ public final class DashScopeASRProvider: VoiceASRProviding, @unchecked Sendable 
             let vocabList = config.vocabulary.joined(separator: ", ")
             messages.append([
                 "role": "system",
-                "content": "Domain vocabulary terms for accurate transcription: \(vocabList)",
+                "content": [
+                    [
+                        "type": "text",
+                        "text": "Domain vocabulary terms for accurate transcription: \(vocabList)",
+                    ],
+                ],
             ])
         }
         messages.append([
