@@ -6,6 +6,7 @@ Nonlocal is a native iOS/iPadOS client designed exclusively for the Nonlocal ACP
 - Connect concurrently to one or more Nonlocal Bridge servers over `ws://` or `wss://` with required Bearer token authentication
 - Strict Nonlocal Bridge admission (`initialize` + `nonlocal/sync` identity verification) and automatic 5-path protocol-incompatibility lockout with in-place recovery
 - Multi-server aggregated and single-server home views, project directory aliases, 3-state activity dots, Antigravity quota cards, remote file/directory preview, inline slash-command autocomplete, and offline Mermaid rendering
+- Hold-to-talk and tap-to-record voice input with 4 ASR providers (Apple Native Speech, Alibaba DashScope, Volcengine Doubao Flash, and OpenAI-compatible endpoints), custom vocabulary, and device-only Keychain API key storage
 - 8-language localization (`en`, `zh-Hans`, `zh-Hant`, `ko`, `ru`, `es`, `fr`, `de`)
 
 ## Repository layout

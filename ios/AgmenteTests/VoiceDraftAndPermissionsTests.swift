@@ -100,11 +100,11 @@ final class VoiceDraftAndPermissionsTests: XCTestCase {
     // MARK: - Unfocused Append Smart Spacing & Whitespace-Only Transcript
 
     func testUnfocusedDraftAppendSmartSpacingAndWhitespaceCleanup() async throws {
-        // Use Unicode escapes so test file has clean ASCII / CJK coverage
-        let cnHello = "\u{4F60}\u{597D}" // 你好
-        let cnPleaseCheck = "\u{8BF7}\u{770B}" // 请看
-        let cnLog = "\u{65E5}\u{5FD7}" // 日志
-        let cnExisting = "\u{5DF2}\u{6709}" // 已有
+        // Use Unicode escapes so test file stays pure ASCII while covering CJK text
+        let cnHello = "\u{4F60}\u{597D}" // "hello" in Simplified Chinese
+        let cnPleaseCheck = "\u{8BF7}\u{770B}" // "please check" in Simplified Chinese
+        let cnLog = "\u{65E5}\u{5FD7}" // "log" in Simplified Chinese
+        let cnExisting = "\u{5DF2}\u{6709}" // "existing" in Simplified Chinese
 
         let cases: [(String, String, String, Bool)] = [
             ("", cnHello, cnHello, true),

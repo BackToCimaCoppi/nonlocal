@@ -41,6 +41,7 @@
 - **低内存按目录进程池**：按工作区目录懒派生子进程，支持空闲自动回收、透明唤醒与桥接重启后的会话配置恢复。
 - **稳健的移动端断线同步**：内置增量轮次缓冲（`nonlocal/sync`）、切后台/断网恢复不丢流，以及单连接 `4001` 抢占机制，杜绝多端互踢重连死循环。
 - **远程工作区只读浏览**：支持快速浏览目录（`nonlocal/fs_list`）与安全预览文本/图片（`nonlocal/fs_read_file`，支持 512 KiB UTF-8 文本与 10 MiB 图片）。
+- **语音输入与多引擎智能转写（iOS）**：内置全宽语音输入条，支持按住说话（上滑取消）与轻点持续录音，转写结果仅填入草稿不自动发送；支持苹果原生语音（零配置端侧优先）以及 iOS 客户端直连阿里云百炼（`qwen3-asr-flash`）、火山豆包极速版（`Seed-ASR 2.0`）与 OpenAI 兼容语音接口（`gpt-4o-transcribe`、Whisper、Groq 或局域网自建服务），支持自定义专业词表与本机 iOS Keychain 密钥隔离。
 - **跨平台 CLI 与用户级守护**：统一的 `nonlocal-bridge` 命令（`init`、`start`、`stop`、`restart`、`status`、`logs`、`token`、`doctor --json`、`service`、`template`），自动适配 macOS `launchd` 与 Linux Ubuntu `systemd --user`。
 - **默认安全隔离**：默认仅绑定 `127.0.0.1`，Bearer Token 独立存放于 `0600` 文件绝不写入 `config.json`，`/health` 仅限纯本机回环访问，内置防暴力破解限流。
 

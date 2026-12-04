@@ -40,6 +40,7 @@
 - **Low-memory per-cwd process pool**: Lazy-spawned worker processes per workspace directory with automatic idle reclamation, transparent wake-up, and session state recovery across bridge restarts.
 - **Resilient mobile sync**: Incremental turn buffering (`nonlocal/sync`), disconnect recovery without losing streaming turns, and single-client preemption (`4001`) so multiple tabs/devices never fight in reconnect loops.
 - **Remote workspace inspection**: Fast remote directory browsing (`nonlocal/fs_list`) and safe text/image file preview (`nonlocal/fs_read_file`, up to 512 KiB UTF-8 text / 10 MiB images).
+- **Voice input & multi-provider ASR (iOS)**: Hold-to-talk (with slide-up cancel) and tap-to-record voice bar that fills drafts without auto-sending. Supports Apple Native Speech (zero-config, on-device first) plus direct client-side connections to Alibaba DashScope (`qwen3-asr-flash`), Volcengine Doubao Flash (`Seed-ASR 2.0`), and OpenAI-compatible ASR endpoints (`gpt-4o-transcribe`, Whisper, Groq, or LAN servers), with shared custom vocabulary and device-only iOS Keychain key storage.
 - **Cross-platform CLI & user daemons**: One `nonlocal-bridge` CLI (`init`, `start`, `stop`, `restart`, `status`, `logs`, `token`, `doctor --json`, `service`, `template`) supporting macOS `launchd` and Linux Ubuntu `systemd --user`.
 - **Secure by default**: Binds `127.0.0.1` only by default, stores Bearer tokens in isolated `0600` files outside `config.json`, restricts `/health` to pure loopback, and rate-limits failed handshakes.
 

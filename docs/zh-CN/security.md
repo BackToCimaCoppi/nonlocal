@@ -64,3 +64,12 @@
 - **封闭自有会话白名单**：桥接只列出和管理通过 Nonlocal 创建的自有会话，不暴露、不接管也不允许误删电脑端原生会话。
 - **远程文件安全读取**：`nonlocal/fs_read_file` 对文本限额 `512 KiB`（UTF-8 安全截断不出现乱码字符）、对图片限额 `10 MiB`，快拒二进制与 FIFO，日志零文件内容。
 - **符号链接逃逸拦截**：Antigravity 级联删会话拦截中间目录软链逃逸（`-32023`），绝不误删无关会话。
+
+---
+
+## 7. iOS 客户端语音转写凭据与数据边界
+
+- **客户端直连，不经由桥接**：语音录音与转写完全在 iOS 客户端内部完成（`ios/Agmente/Voice/`），录音文件与云端语音 API Key 不会经过 `nonlocal-bridge`。
+- **本机 Keychain 独占隔离**：云端语音引擎 API Key（阿里云百炼、火山豆包、OpenAI 兼容接口）仅保存在本机 iOS Keychain（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`），不同步至 iCloud，绝不写入 `UserDefaults` 或日志。
+- **公网强制 HTTPS 与报错脱敏**：公网 ASR 接口强制使用 `https://`（仅回环、RFC 1918 / ULA / 链路本地局域网 IP 及 `.local` 主机允许 `http://`）；所有报错与连接测试反馈在展示前都会自动脱敏 Bearer Token、`X-Api-Key`、URL 凭据/查询参数及已存密钥。
+- **临时录音用完即焚**：录音仅暂存于 App 沙盒 `tmp/` 目录，转写成功或放弃后立即删除，冷启动时自动清理残留文件。

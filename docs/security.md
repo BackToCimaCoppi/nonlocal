@@ -64,3 +64,12 @@ Any non-loopback or proxied request to `/health` receives `404 Not Found`.
 - **Closed owned-session allowlist**: The bridge only lists and manages sessions created through Nonlocal. Desktop-only sessions are not exposed or deletable through the bridge.
 - **Remote filesystem safety**: `nonlocal/fs_read_file` caps text previews at `512 KiB` (UTF-8 safe truncation) and images at `10 MiB`, fast-rejects binaries/FIFOs, and logs zero file contents.
 - **Symlink escape protection**: Antigravity cascade deletion rejects intermediate symlink escapes (`-32023`) and never touches unrelated sessions.
+
+---
+
+## 7. iOS Voice Input & ASR Credential Boundaries
+
+- **Direct client-to-provider ASR**: Voice recording and transcription run entirely inside the iOS client (`ios/Agmente/Voice/`). Audio recordings and ASR API keys are never sent through `nonlocal-bridge`.
+- **Device-only Keychain storage**: Cloud ASR API keys (Alibaba DashScope, Volcengine Doubao, OpenAI-compatible) are stored exclusively in the local iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, never synced to iCloud and never written to `UserDefaults` or logs).
+- **HTTPS enforcement & redaction**: Public ASR endpoints require `https://` (plaintext `http://` is permitted only for loopback, RFC 1918 / ULA / link-local LAN IPs, or `.local` hosts). User-visible errors and connection-test diagnostics redact Bearer tokens, `X-Api-Key` headers, URL credentials/query tokens, and all stored ASR keys before display.
+- **Ephemeral audio files**: Temporary recordings are stored inside the app's sandbox `tmp/` directory, cleaned up immediately after successful transcription or discard, and swept on cold launch.
